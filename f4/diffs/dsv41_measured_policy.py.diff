@@ -1,0 +1,32 @@
+F4 drafter upgrade for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/core/sched/dsv41_measured_policy.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (vLLM / canoziia/vllm-sm80 code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-15. The change is licensed under the
+Apache License 2.0.
+What changed:
+  CapturedGraphIndex.allowed_ks() gains a max_k parameter (default 5, unchanged behaviour) so the extended
+  tier can ask for widths 6..N.
+sha256 of the original file:     81bc6aca4b4f820c1dcc1ecc256069392cda9271c4c1407e515f2137672ef7ea
+sha256 of the file after patch:  e324196dfdb72f8f230f1f30385f4171719b0d9ad13c224e93139048c9be3d23
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../build_f4_patches.sh.
+
+--- a/vllm/v1/core/sched/dsv41_measured_policy.py
++++ b/vllm/v1/core/sched/dsv41_measured_policy.py
+@@ -312,11 +312,12 @@
+             concurrency, k
+         )
+ 
+-    def allowed_ks(self, concurrency: int, allow_k0: bool) -> list[int]:
++    def allowed_ks(self, concurrency: int, allow_k0: bool, max_k: int = 5) -> list[int]:
+         """Return all in-graph k values for `concurrency` (or all k if none
+-        are captured for this concurrency)."""
++        are captured for this concurrency). F4: `max_k` (default 5, the
++        history policy's tier-1 range) lets the extended-width tier ask for 6..N."""
+         min_k = 0 if allow_k0 else 1
+-        all_ks = list(range(min_k, 6))
++        all_ks = list(range(min_k, max_k + 1))
+         if not self.enabled:
+             return all_ks
+         in_g = [k for k in all_ks if self.in_graph(concurrency, k)]

@@ -9,6 +9,10 @@
 #   serve.sh warm              read the Engram tables into the page cache
 #   serve.sh dry-run [r1|r2]   print the docker command, start nothing
 #
+#   SPEC_PROFILE=f4 (default): F4 drafter upgrade, 7-token drafts with the two-tier width policy and the prefix-causal
+#   draft block; needs the four engine files built once by f4/build_f4_patches.sh (mounted read-only, sha256-checked
+#   at every start). SPEC_PROFILE=k5: the engine as shipped, 5-token drafts. See CHANGELOG.md.
+#
 # Settings come from the environment, or from the file named by SERVE_ENV (default: serve.env next to this script).
 # See serve.env.example. The engine command line follows build_command() in the engine's scripts/launch.sh with
 # HOST_KV=0 and these differences:
@@ -46,6 +50,8 @@ HARDEN=${HARDEN:-1}
 PIN_DEVICES=${PIN_DEVICES:-1}
 API_KEY_FILE=${API_KEY_FILE:-}
 PUBLISH_ADDR=${PUBLISH_ADDR:-127.0.0.1}
+SPEC_PROFILE=${SPEC_PROFILE:-f4}
+F4_DIR=${F4_DIR:-$HERE/f4/out}
 [ "$PUBLISH_ADDR" = localhost ] && PUBLISH_ADDR=127.0.0.1
 START_TIMEOUT_S=${START_TIMEOUT_S:-3600}
 EXTRA_ENV=${EXTRA_ENV:-}
@@ -76,6 +82,11 @@ check_settings() {
   [ -f "$ENGRAM_DIR/manifest.json" ] || die "ENGRAM_DIR='$ENGRAM_DIR' has no manifest.json (run the engine's scripts/prepare-engram.sh)"
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not found (build it from the engine repository)"
   [ -z "$API_KEY_FILE" ] || [ -r "$API_KEY_FILE" ] || die "API_KEY_FILE=$API_KEY_FILE is not readable"
+  case $SPEC_PROFILE in
+    f4) [ -f "$F4_DIR/MANIFEST.sha256" ] || die "SPEC_PROFILE=f4 needs the F4 engine files in $F4_DIR: run f4/build_f4_patches.sh once (or set SPEC_PROFILE=k5)" ;;
+    k5) ;;
+    *) die "SPEC_PROFILE must be f4 or k5" ;;
+  esac
   case $PUBLISH_ADDR in
     127.0.0.1) ;;
     *) [ -n "$API_KEY_FILE" ] || die "PUBLISH_ADDR=$PUBLISH_ADDR makes the API reachable from the network: set API_KEY_FILE, or keep 127.0.0.1 and put HAProxy in front" ;;
@@ -116,10 +127,22 @@ device_args() {
   done
 }
 
+# F4: check the patched engine files against their MANIFEST and mount them read-only over the image's copies
+F4_SITE=/usr/local/lib/python3.14/dist-packages
+f4_mounts() {
+  local _sha name _arrow rel
+  ( cd "$F4_DIR" && grep -v '^#' MANIFEST.sha256 | awk 'NF {print $1"  "$2}' | sha256sum --quiet -c - ) ||
+    die "the F4 engine files in $F4_DIR do not match their MANIFEST.sha256 (rebuild with f4/build_f4_patches.sh)"
+  while read -r _sha name _arrow rel _; do
+    [ -n "$rel" ] && printf '%s\n' -v "$(readlink -f "$F4_DIR/$name"):$F4_SITE/$rel:ro"
+  done < <(grep -v '^#' "$F4_DIR/MANIFEST.sha256")
+}
+
 build_command() {
-  local m G shm=8 e root
+  local m G shm=8 e root nspec=5 penv=()
   m=$(readlink -f "$MODEL_DIR")
   G=$(capture_sizes "$MAX_NUM_SEQS")
+  if [ "$SPEC_PROFILE" = f4 ]; then nspec=7; penv=(VLLM_DSV41_EXT_K=7 VLLM_DSPARK_CAUSAL_PREFIX=5); fi
   local args=("/models/$(basename "$m")" --host=0.0.0.0 "--port=$PORT" --sse-keep-alive-interval=15
     "--served-model-name=$SERVED_MODEL_NAME" --trust-remote-code --disable-custom-all-reduce --dtype=bfloat16
     --tensor-parallel-size=4 --decode-context-parallel-size=1 --pipeline-parallel-size=1
@@ -127,7 +150,7 @@ build_command() {
     "--compilation-config={\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"decode_cudagraph_capture_request_sizes\":[$G],\"max_decode_cudagraph_capture_requests\":$MAX_NUM_SEQS}"
     --kv-cache-dtype=auto "--kv-cache-memory=$KV_CACHE_BYTES" --prefix-cache-retention-interval=1024
     --enable-prefix-caching --enable-prompt-tokens-details '--engram-config={"cpu_offload":true}'
-    '--speculative-config={"method":"dspark","num_speculative_tokens":5,"use_local_argmax_reduction":true,"enable_adaptive_verification":true,"adaptive_verification_decay":0.95}'
+    "--speculative-config={\"method\":\"dspark\",\"num_speculative_tokens\":$nspec,\"use_local_argmax_reduction\":true,\"enable_adaptive_verification\":true,\"adaptive_verification_decay\":0.95}"
     --tokenizer-mode=deepseek_v41 --enable-auto-tool-choice --tool-call-parser=deepseek_v41 --reasoning-parser=deepseek_v41
     '--structured-outputs-config={"backend":"auto","disable_any_whitespace":false}'
     --long-prefill-token-threshold=2048 --prefill-schedule-interval=4
@@ -139,7 +162,7 @@ build_command() {
     VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=30
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32 VLLM_DSV4_MXFP4_DECODE_MAX_TOKENS=192 VLLM_DSPARK_DRAFT_HEAD_FP8=0
     VLLM_DSV41_OPT_PROFILE=auto VLLM_DSV41_OFFLOAD_VISION_EMBED=1
-    VLLM_USE_BREAKABLE_CUDAGRAPH=1 "VLLM_DSV41_SUBWIDTH_GRAPHS=$G:2-5"
+    VLLM_USE_BREAKABLE_CUDAGRAPH=1 "VLLM_DSV41_SUBWIDTH_GRAPHS=$G:2-$nspec" "${penv[@]}"
     VLLM_DSV41_ENGRAM_SHM_DIR=/engram-shm VLLM_DSV41_ENGRAM_SHM_REGISTER=0 VLLM_DSV41_ENGRAM_HOSTFUNC=1
     VLLM_DSV41_ENGRAM_MADV=random VLLM_DSV41_ENGRAM_LOOKAHEAD=1 VLLM_DSV41_ENGRAM_HOSTFUNC_STATS=60
     VLLM_DSV41_PREFILL_MOE_PIPE=2 VLLM_DSV41_PREFILL_2MB_OPROJ_ANY=1
@@ -166,6 +189,10 @@ build_command() {
   while read -r root; do
     [ -n "$root" ] && RUN+=(-v "$root:$root:ro")
   done < <(link_roots)
+  if [ "$SPEC_PROFILE" = f4 ]; then
+    local mnts; mnts=$(f4_mounts) || exit 1
+    [ -n "$mnts" ] && mapfile -t -O "${#RUN[@]}" RUN <<<"$mnts"
+  fi
   RUN+=(-v "$m:/models/$(basename "$m"):ro" -v "$CACHE:/root/.cache" -v "$(readlink -f "$ENGRAM_DIR"):/engram-shm:ro"
     "$IMAGE" "${args[@]}")
 }
@@ -199,7 +226,7 @@ start() {
   fi
   log "power limit of GPUs $GPUS: $(nvidia-smi -i "$GPUS" --query-gpu=power.limit --format=csv,noheader,nounits | tr '\n' ' ')"
   "${RUN[@]}" >/dev/null || { log "FAIL: docker run"; exit 1; }
-  log "started $NAME ($MODEL_DIR, $IMAGE) on GPUs $GPUS, $PUBLISH_ADDR:$PORT (harden=$HARDEN, pin_devices=$PIN_DEVICES)"
+  log "started $NAME ($MODEL_DIR, $IMAGE, spec=$SPEC_PROFILE) on GPUs $GPUS, $PUBLISH_ADDR:$PORT (harden=$HARDEN, pin_devices=$PIN_DEVICES)"
   local t0 url; t0=$(date +%s); url="http://$(local_addr):$PORT/health"
   until curl -sf -m 5 "$url" >/dev/null; do
     [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ] || { log "FAIL: container exited (docker logs $NAME)"; exit 1; }
@@ -231,5 +258,5 @@ case $CMD in
   status) status "$R" ;;
   warm) warm ;;
   dry-run) replica "$R"; check_settings; build_command; printf '%q ' "${RUN[@]}"; echo ;;
-  *) sed -n 2,11p "$0"; exit 2 ;;
+  *) sed -n 2,16p "$0"; exit 2 ;;
 esac

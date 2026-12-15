@@ -1,0 +1,46 @@
+F4 drafter upgrade for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/attention/backends/mla/sparse_swa.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (vLLM / canoziia/vllm-sm80 code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-15. The change is licensed under the
+Apache License 2.0.
+What changed:
+  With VLLM_DSPARK_CAUSAL_PREFIX=P (> 0), the first P queries of the DSpark draft block attend to the context
+  window plus block tokens 0..P-1 only (what a P-wide block sees); later queries still see the whole block.
+  P unset or 0 = unchanged behaviour.
+sha256 of the original file:     a05cec95b792cea9c25b45fd7f236092b1349163e4f2920c42326c203b59335b
+sha256 of the file after patch:  16134cc3873131cb859ebc418453bc7361bf989b6681c769f8656eda848657d1
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../build_f4_patches.sh.
+
+--- a/vllm/v1/attention/backends/mla/sparse_swa.py
++++ b/vllm/v1/attention/backends/mla/sparse_swa.py
+@@ -21,6 +21,14 @@
+ from vllm.platforms import current_platform
+ from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
+ from vllm.triton_utils import tl, triton
++
++import os as _dd_os
++
++# F4: VLLM_DSPARK_CAUSAL_PREFIX=P (>0) makes the DSpark draft block "prefix-causal": the first P block
++# queries (anchor + P-1 noise) attend to the context window plus block tokens 0..P-1 only, i.e. exactly what a
++# width-P drafter sees, while queries P..N-1 still see the whole block. With P = the trained block width (5), a
++# wider draft block (N = 6/7) keeps drafts 1..P equal to the width-P drafts. 0 (default) = stock behaviour.
++_DSPARK_CAUSAL_PREFIX = tl.constexpr(int(_dd_os.environ.get("VLLM_DSPARK_CAUSAL_PREFIX", "0") or 0))
+ from vllm.utils.math_utils import cdiv, next_power_of_2
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+@@ -1302,6 +1310,13 @@
+         # Block-anchored window (shared by every token in the block) + full block.
+         start_pos = tl.maximum(prefix_len - window_size, 0)
+         end_pos = seq_len
++        if _DSPARK_CAUSAL_PREFIX > 0:
++            rel = token_idx - query_start
++            end_pos = tl.where(
++                rel < _DSPARK_CAUSAL_PREFIX,
++                tl.minimum(prefix_len + _DSPARK_CAUSAL_PREFIX, seq_len),
++                seq_len,
++            )
+ 
+         swa_len = end_pos - start_pos
+         tl.store(swa_lens_ptr + pid, swa_len)

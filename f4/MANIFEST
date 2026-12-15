@@ -1,0 +1,7 @@
+# F4 drafter upgrade: files of the vLLM package in the dsv41-sm80-hostkv image (commit d79c4c9),
+# relative to /usr/local/lib/python3.14/dist-packages.
+# name  path  sha256-of-original  sha256-after-patch
+dsv41_fixed_policy.py  vllm/v1/core/sched/dsv41_fixed_policy.py  7de92f87d8a76d4ab48d2c68917f3836bb92ee21603ee16314ee40a36facad11  eebadd79da93e7bd140146a5644ce3759dfd8007ba3c6443526639c4bcc764d3
+dsv41_measured_policy.py  vllm/v1/core/sched/dsv41_measured_policy.py  81bc6aca4b4f820c1dcc1ecc256069392cda9271c4c1407e515f2137672ef7ea  e324196dfdb72f8f230f1f30385f4171719b0d9ad13c224e93139048c9be3d23
+config_vllm.py  vllm/config/vllm.py  d2d02052b5d5e86a951230cca9e6b8fff44c955a05e56c3dad099c5c23b3deae  975093f08109c0614b4ed04e810d213cce54f3ad0084f98668f79341825be707
+sparse_swa.py  vllm/v1/attention/backends/mla/sparse_swa.py  a05cec95b792cea9c25b45fd7f236092b1349163e4f2920c42326c203b59335b  16134cc3873131cb859ebc418453bc7361bf989b6681c769f8656eda848657d1

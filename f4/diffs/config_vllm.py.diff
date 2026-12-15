@@ -1,0 +1,25 @@
+F4 drafter upgrade for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/config/vllm.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (vLLM / canoziia/vllm-sm80 code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-15. The change is licensed under the
+Apache License 2.0.
+What changed:
+  The adaptive-verification check accepts num_speculative_tokens 6..VLLM_DSV41_EXT_K in addition to 5. Without
+  VLLM_DSV41_EXT_K it behaves as before.
+sha256 of the original file:     d2d02052b5d5e86a951230cca9e6b8fff44c955a05e56c3dad099c5c23b3deae
+sha256 of the file after patch:  975093f08109c0614b4ed04e810d213cce54f3ad0084f98668f79341825be707
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../build_f4_patches.sh.
+
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -3519,7 +3519,7 @@
+             )
+             if (
+                 not current_platform.is_device_capability_family(80)
+-                or spec_config.num_speculative_tokens != 5
++                or spec_config.num_speculative_tokens not in (5, *range(6, 1 + int(os.environ.get("VLLM_DSV41_EXT_K", "5") or 5)))  # F4: K>5 only with VLLM_DSV41_EXT_K
+                 or spec_config.draft_sample_method != "greedy"
+                 or not valid_pp_tp_dcp
+                 or (

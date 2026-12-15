@@ -8,7 +8,10 @@ Optionally it serves the [OpenUncensored](https://huggingface.co/OpenUncensored/
 of the model, either as a 1.7 GB overlay on top of the official checkpoint or as a
 [full checkpoint](https://huggingface.co/darkmaniac7/DeepSeek-V4.1-Flash-1214-OpenUncensored) that is ready to serve.
 
-This repository contains no engine code. The engine is
+**Latest change** ([CHANGELOG](CHANGELOG.md)): 2026-12-15, [F4 drafter upgrade](#drafter-upgrade-f4), now the default:
++6.4% single-stream decode with the engine's `decode.py`, +16-20% on edits, rewrites and data transforms, no retraining.
+
+This repository contains no engine code apart from four small diffs (F4). The engine is
 [domrockt/dsv41-sm80-hostkv](https://github.com/domrockt/dsv41-sm80-hostkv) at commit `d79c4c9`, built unmodified from its
 Dockerfile on the pinned base image of [canoziia/vllm-sm80](https://github.com/canoziia/vllm-sm80). What this repository adds:
 
@@ -17,8 +20,10 @@ Dockerfile on the pinned base image of [canoziia/vllm-sm80](https://github.com/c
 | [`serve.sh`](serve.sh), [`serve.env.example`](serve.env.example) | launcher: hardened `docker run`, Engram warm-up, health wait; one replica by default, a second one for 8 GPUs |
 | [`haproxy.cfg`](haproxy.cfg) | optional front door: client allow-list, admin route blocked; "balance first" over two replicas on 8 GPUs |
 | [`build_ou_view.py`](build_ou_view.py), [`ou-index-delta.json`](ou-index-delta.json) | builds the OpenUncensored model view; can also recompute the overlay from public inputs |
+| [`f4/`](f4) | F4 drafter upgrade: four diffs against engine files, their MANIFEST, and `build_f4_patches.sh` |
 | [`systemd/dsv41-replica@.service`](systemd/dsv41-replica@.service) | example unit, one instance per replica |
 | [`bench/`](bench/README.md) | how the numbers below were measured |
+| [`CHANGELOG.md`](CHANGELOG.md) | dated list of serving changes |
 
 ## Requirements (one quad)
 
@@ -45,15 +50,20 @@ of them, all under one CPU socket, measured on 2026-12-15 at a 300 W power limit
 
 **Decode, tokens per second**
 
-| | Stock, one replica (4 GPUs) | OU, one replica (4 GPUs) |
-|---|---:|---:|
-| Engine's `bench/decode.py`, 1 stream x 512 tokens | 524-525 | 510-513 |
-| Same, mean of its 4 code prompts (Python / Go / Rust / TypeScript) | 485.5 | 460.5 |
-| Same, 16 streams x 256 tokens, total | 1,666 | 1,879 |
-| 1 user: count to 200 / short Python function / hash-map explanation | 648 / 484 / 308 | 638 / 445 / 345 |
-| 8 users at once, count to 200, total | 2,080 | 2,066 |
+| | Stock, K5, one replica (4 GPUs) | OU, K5, one replica (4 GPUs) | OU, F4, one replica (4 GPUs) ¹ |
+|---|---:|---:|---:|
+| Engine's `bench/decode.py`, 1 stream x 512 tokens | 524-525 | 510-513 | 539 |
+| Same, mean of its 4 code prompts (Python / Go / Rust / TypeScript) | 485.5 | 460.5 | 467.3 |
+| Same, 16 streams x 256 tokens, total | 1,666 | 1,879 | 1,803 |
+| 1 user: count to 200 / short Python function / hash-map explanation | 648 / 484 / 308 | 638 / 445 / 345 | 656 / 430 / 313 |
+| 8 users at once, count to 200, total | 2,080 | 2,066 | 1,992 |
 
-Decode speed depends on the text: the engine drafts 5 tokens per step (DSpark speculative decoding), and predictable
+K5 = the engine's original 5-token drafting, which produced the first two columns. F4 = the
+[drafter upgrade](#drafter-upgrade-f4), now the default in `serve.sh`.
+¹ F4 was measured later, on the server's other quad, back to back with K5 in the same window; K5 measured 507 / 448.4 /
+1,814 / 625 / 434 / 336 / 2,053 there. Compare the F4 column with those, not with the K5 columns of this table.
+
+Decode speed depends on the text: the engine drafts 5 tokens per step (7 with F4; DSpark speculative decoding), and predictable
 output (counting is the extreme case) accepts more of the drafts than free prose does. The last two rows use the three
 prompts of a public decode benchmark, see [bench/README.md](bench/README.md).
 
@@ -85,6 +95,68 @@ The KL reference is a run of the stock model on a different vLLM-based engine; "
 this engine, so 0.0069 is the drift that comes from the engine alone. Refusals and over-refusals were counted with a
 refusal-phrase detector, not a judge model. These are small sets: one item of GSM8K or tool calls is 1.25 or 5 points.
 
+## Drafter upgrade (F4)
+
+*Added 2026-12-15; the default since then (`SPEC_PROFILE=f4`). `SPEC_PROFILE=k5` returns to the engine as shipped.*
+
+**How it works, in plain words.** The engine speeds up decoding with a small drafter (DSpark) that guesses the next few
+tokens; the model then checks the whole guess in one pass and keeps the part it agrees with. As shipped, the drafter
+guesses 5 tokens per step, and a history-based policy narrows the guess for requests whose guesses keep failing. F4
+changes three things, without retraining and without new weights:
+
+- **Longer guesses when they pay off.** The drafter may guess up to 7 tokens. A second tier on top of the shipped policy
+  widens the block beyond 5 only when the policy already wants the full 5 for every running request and only one request
+  is running, and only to a width whose expected accepted tokens per step outweigh the longer step; only widths with a
+  captured CUDA graph qualify.
+- **The first 5 guesses stay as good as before.** The drafter was trained on 5-wide blocks. In a 7-wide block, positions
+  6 and 7 would be visible to positions 1-5 and disturb them. F4 masks the block so that positions 1-5 see exactly what
+  they see in a 5-wide block ("prefix-causal" block); positions 6 and 7 are a bonus on top.
+- **Settings:** `num_speculative_tokens` 7 (adaptive verification stays on), `VLLM_DSV41_SUBWIDTH_GRAPHS=<sizes>:2-7`,
+  `VLLM_DSV41_EXT_K=7`, `VLLM_DSPARK_CAUSAL_PREFIX=5`, and four patched engine files (diffs in [`f4/diffs/`](f4/diffs),
+  built by [`f4/build_f4_patches.sh`](f4/build_f4_patches.sh)).
+
+It helps most where the answer repeats text from the prompt (edits, rewrites, data transforms), where the drafter's guesses
+are long and right.
+
+**Results**, one replica (4 GPUs), OpenUncensored weights, K5 and F4 measured back to back in the same window, tokens per
+second (single request unless noted):
+
+| Prompt | K5 | F4 | Change |
+|---|---:|---:|---:|
+| Engine's `bench/decode.py`, 1 stream x 512 tokens | 506.7 | 539.2 | +6.4% |
+| Same, mean of its 4 code prompts | 448.4 | 467.3 | +4.2% |
+| Same, 16 streams x 256 tokens, total | 1,814 | 1,803 | -0.6% |
+| Edit a given Python file (691 tokens out) | 584.7 | 681.3 | +16.5% |
+| Rewrite a given file in Go (538 tokens) | 582.3 | 698.4 | +19.9% |
+| Transform a given JSON array (860 tokens) | 590.2 | 703.9 | +19.3% |
+| Generate a JSON array (400 tokens) | 484.9 | 546.7 | +12.7% |
+| Write a long Python module (400 tokens) | 402.1 | 415.7 | +3.4% |
+| Reproduce a text, fixing its spelling (202 tokens) | 412.7 | 412.2 | -0.1% |
+| 3 developer-task prompts (traceback, tests, SQL), T=0 / T=0.7 | 464.9 / 409.2 | 481.0 / 415.3 | +3.5% / +1.5% |
+| 3 chat prompts, T=0 / T=0.7 | 267.7 / 258.0 | 274.3 / 260.8 | +2.5% / +1.1% |
+| 8 prose prompts (essay, story, email, ...), T=0 / T=0.7 | 222.9 / 222.5 | 222.1 / 222.8 | -0.4% / +0.1% |
+| 1 user: count to 200 / short Python function / hash-map explanation | 625 / 434 / 336 | 656 / 430 / 313 | +5.0% / -0.9% / -6.9% |
+| 2 / 4 / 8 users at once, count to 200, total | 770 / 1,274 / 2,053 | 755 / 1,272 / 1,992 | -1.9% / -0.1% / -3.0% |
+
+The prompt sets aggregate tokens over decode time. The single hash-map prompt reads -6.9%, while the 8-prompt prose set
+is level, so we count that as the variance of one greedy trajectory. With 2 or more requests at once the policy keeps the
+5-wide block, and the numbers stay within 3% of K5.
+
+**Quality.** Along the same greedy outputs, the next-token distributions (top 5) of F4 and K5 differ by a KL divergence of
+0.00044 per token (K5 against a repeat of itself: 0.00007; for scale, the OpenUncensored edit against stock: 0.016). GSM8K-80
+(79/80) and HumanEval-80 (80/80) are identical to K5, and the runs had no errors.
+
+**Why the mask matters.** The same wider block without the prefix-causal mask (7 tokens and the two-tier policy only)
+measured, in the same window: 8 prose prompts -0.8% / -4.5% (T=0 / T=0.7) and one prose prompt -16% against K5;
+`decode.py` 497 (F4 539); 16 streams 1,736 (F4 1,803); KL against K5 0.00117 (F4 0.00044). So the mask is worth about
++4-5% on chat, up to +5% on prose, +4% at 16 streams and +8% on `decode.py`, and it cuts the drift from K5 by more than
+half. The mask helped or tied on every prompt except two: the short code answer and the developer-task prompts at T=0.7 came out
+faster without it.
+
+**Caveat.** On very short chat answers (about 100 tokens, time to first token included) F4 may be 2-4% slower than K5.
+That is within about twice the run-to-run noise and is being checked. If your traffic is mostly short chat,
+`SPEC_PROFILE=k5` is the fallback.
+
 ## Quick start (one quad)
 
 **1. Get the checkpoint** (MIT license). The numbers above used revision `8108c1f477ea07125394e8be834696f6f9b13cfe`.
@@ -110,6 +182,16 @@ docker build --build-arg SOURCE_URL=https://github.com/domrockt/dsv41-sm80-hostk
 The Dockerfile pins the base image `ghcr.io/canoziia/vllm-sm80@sha256:048c1bfe5d8264a5c85e94e5b5699dff498290ca4803154804c2a58cfc65e714`,
 checks every patched file against its expected checksum and runs the engine's CPU self-tests; the build fails if any of that
 fails.
+
+Then build the four [F4](#drafter-upgrade-f4) engine files once (from the recipe's directory). The script copies the
+originals out of the image (the container is never started), checks their sha256, applies the diffs in `f4/diffs/` and
+writes `f4/out/`, which `serve.sh` mounts read-only:
+
+```bash
+f4/build_f4_patches.sh --image dsv41-sm80-hostkv:d79c4c9
+```
+
+Skip this and set `SPEC_PROFILE=k5` in `serve.env` to run the engine exactly as shipped.
 
 **3. Write the Engram tables once** with the engine's script, with four shards (one per GPU of the replica):
 
@@ -161,7 +243,8 @@ Pick one:
 - **Engine settings.** The command line in `serve.sh` is the one the engine's own launcher builds (`build_command()` in its
   `scripts/launch.sh`, defaults from its `.env.example`) with `HOST_KV=0`: the engine's host-RAM KV pool is off, and the
   replica keeps about 2.6M tokens of KV cache on its GPUs. The engine accepts up to 20 requests at once, with CUDA graphs
-  for 1, 2, 4, 8, 16 and 20 of them, and drafts 5 tokens per step (DSpark).
+  for 1, 2, 4, 8, 16 and 20 of them. Drafting: 7 tokens per step with the [F4 drafter upgrade](#drafter-upgrade-f4)
+  (`SPEC_PROFILE=f4`, the default), 5 with `SPEC_PROFILE=k5` (the engine as shipped).
 - **RAM tier: 24 GiB per replica** (the engine's default is 48). Finished KV blocks are kept in RAM and copied back when
   a conversation returns. 24 GiB leaves room for two replicas plus the Engram tables on a 377 GB host
   ([Scale-out](#scale-out-8-gpus)); on a single quad with RAM to spare you can raise `RAM_TIER_GIB`.
@@ -304,6 +387,10 @@ turn went to the other replica: check that HAProxy uses `balance first` with `ma
 
 **The OU view loads, but the model behaves like stock.** The overlay must be listed in the view's index and must sort
 after the shards; rebuild the view with `build_ou_view.py` and do not enable multi-threaded or shuffled weight loading.
+
+**`SPEC_PROFILE=f4 needs the F4 engine files`, or `build_f4_patches.sh` reports a sha256 mismatch.** Build the files with
+`f4/build_f4_patches.sh --image <your engine image>`. A mismatch on the originals means the image is not the one built from
+commit `d79c4c9`; the diffs fit only that version. Until then, `SPEC_PROFILE=k5` runs without them.
 
 **Images by URL are rejected with HTTP 400.** Intended: send images inline as `data:` URLs, or set
 `--allowed-media-domains` (via `EXTRA_ARGS`) to the domains you trust.

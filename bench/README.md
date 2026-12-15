@@ -41,6 +41,17 @@ Temperature 0, thinking off, at most 400 tokens per answer.
 The counting prompt is the best case for speculative decoding; the prose prompt is closer to ordinary chat. The coding answer
 is short (about 50 tokens), so its multi-user numbers are dominated by time to first token and are not shown.
 
+## F4 comparison
+
+The [F4 table](../README.md#drafter-upgrade-f4) ran K5 and F4 back to back on the same quad in one window, OpenUncensored
+weights, temperature 0 unless noted, thinking off. Besides the engine's `decode.py` and the three-prompt bench above it
+used three sets of our own prompts (not published): nine single prompts (the three-prompt bench's three, a long Python
+module, a JSON array, and four that copy much of the prompt into the answer: edit a given Python file, rewrite a given
+file in Go, transform a given JSON array, reproduce a text fixing its spelling), each the median of 3 runs; and 14
+prompts in three groups (8 prose, 3 chat, 3 developer tasks), once at T=0 and twice at T=0.7, aggregated as completion tokens
+over decode time per group. Quality: KL divergence (top 5) of the next-token distributions along the shared part of the
+greedy outputs of 64 prompts, and GSM8K-80 and HumanEval-80 as in the main table, one request at a time.
+
 ## Long prompts and needles
 
 Prompts of 115K, 512K and 907,876 tokens of real text files with three passphrases ("needles") placed at 10%, 50% and 90%

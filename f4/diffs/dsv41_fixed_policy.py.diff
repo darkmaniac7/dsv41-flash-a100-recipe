@@ -1,0 +1,234 @@
+F4 drafter upgrade for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/core/sched/dsv41_fixed_policy.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (vLLM / canoziia/vllm-sm80 code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-15. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds a second tier to the DSV41 history width policy: when tier 1 (unchanged, widths 1..5) picks 5 for every
+  request of a step and concurrency is at most VLLM_DSV41_EXT_MAX_CONC (default 1), choose a common width in
+  5..N (N = min(VLLM_DSV41_EXT_K, num_speculative_tokens)) that maximises expected accepted tokens per step cost,
+  from per-request acceptance history of positions 6..N. Only widths with a captured FULL CUDA graph qualify.
+  Off unless VLLM_DSV41_EXT_K > 5.
+sha256 of the original file:     7de92f87d8a76d4ab48d2c68917f3836bb92ee21603ee16314ee40a36facad11
+sha256 of the file after patch:  eebadd79da93e7bd140146a5644ce3759dfd8007ba3c6443526639c4bcc764d3
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../build_f4_patches.sh.
+
+--- a/vllm/v1/core/sched/dsv41_fixed_policy.py
++++ b/vllm/v1/core/sched/dsv41_fixed_policy.py
+@@ -40,6 +40,33 @@
+             not in ("0", "false", "off", "no")
+         )
+         self.cost_model = OnlineCostModel() if online_enabled else None
++        # F4: two-tier width policy. Tier 1 = the shipped history policy over k = 1..5 (unchanged).
++        # Tier 2 = extended widths 6..N (N = min(VLLM_DSV41_EXT_K, num_speculative_tokens), any N up to the
++        # engine's limits): when tier 1 picks 5 for every request of the step and concurrency <=
++        # VLLM_DSV41_EXT_MAX_CONC (default 1), choose w in 5..N maximising sum_i E_i(w) / C(w), where E_i
++        # extends tier 1's E_i(5) with per-request decayed conditional acceptance of positions 6..N (prior
++        # VLLM_DSV41_EXT_PRIOR, strength VLLM_DSV41_EXT_STRENGTH), and C(w)/C(5) comes from the cost file
++        # VLLM_DSV41_EXT_COST_FILE (or inline JSON in VLLM_DSV41_EXT_COSTS):
++        #   {"<concurrency>": [T(k=0) or null, T(1), ..., T(N)] in ms, ...}   (row used: largest concurrency
++        #   <= the step's, else the smallest), falling back to 1 + VLLM_DSV41_EXT_ROW_FRAC * (w - 5).
++        # Only widths with a captured FULL graph at that concurrency are eligible. Needs
++        # num_speculative_tokens >= N, VLLM_DSV41_SUBWIDTH_GRAPHS up to width N (query length), and the
++        # config/vllm.py validation patch. Off when VLLM_DSV41_EXT_K is unset or <= 5.
++        spec_n = 5
++        try:
++            spec_n = int(vllm_config.speculative_config.num_speculative_tokens)
++        except Exception:
++            pass
++        ext_k = int(os.environ.get("VLLM_DSV41_EXT_K", "0") or 0)
++        self.ext_k = min(ext_k, spec_n) if ext_k > 5 and spec_n > 5 else 0
++        self.ext_max_conc = int(os.environ.get("VLLM_DSV41_EXT_MAX_CONC", "1"))
++        self.ext_row_frac = float(os.environ.get("VLLM_DSV41_EXT_ROW_FRAC", "0.04"))
++        self.ext_prior = float(os.environ.get("VLLM_DSV41_EXT_PRIOR", "0.5"))
++        self.ext_strength = float(os.environ.get("VLLM_DSV41_EXT_STRENGTH", "2.0"))
++        self.ext_margin = float(os.environ.get("VLLM_DSV41_EXT_MARGIN", "1.01"))
++        self.ext_steps = 0
++        self.ext_hist = [0] * max(16, self.ext_k + 1)
++        self.ext_costs = self._load_ext_costs() if self.ext_k else {}
+         self.logger.info(
+             "DSV41 fixed measured CPU policy enabled: decay=%s; online_cost_model=%s; graph_aware=%s (full=%s, piecewise=%s)",
+             decay,
+@@ -48,6 +75,13 @@
+             self.graph_index.by_width if self.graph_index.enabled else "off",
+             self.graph_index.piecewise_tokens if self.graph_index.enabled else [],
+         )
++        if self.ext_k:
++            self.logger.info(
++                "DSV41 extended widths enabled (F4): k up to %d at concurrency <= %d; "
++                "row cost %.3f x C5, prior %.2f/%.1f, margin %.3f, cost rows %s",
++                self.ext_k, self.ext_max_conc, self.ext_row_frac, self.ext_prior,
++                self.ext_strength, self.ext_margin, sorted(self.ext_costs) or "none",
++            )
+ 
+     def make_entry(self, request):
+         return self.new_entry(Policy({"decay": self.decay}))
+@@ -62,6 +96,9 @@
+             fresh=False,
+             seq=0,
+             failed=False,
++            ext_w=0,
++            ext_s=[0.0] * max(0, self.ext_k - 5),
++            ext_r=[0.0] * max(0, self.ext_k - 5),
+         )
+ 
+     def admit(self, request):
+@@ -98,7 +135,113 @@
+             )
+             self.warned = True
+ 
++    def _load_ext_costs(self) -> dict:
++        import json
++        raw = os.environ.get("VLLM_DSV41_EXT_COSTS", "").strip()
++        path = os.environ.get("VLLM_DSV41_EXT_COST_FILE", "").strip()
++        try:
++            if not raw and path:
++                with open(path) as f:
++                    raw = f.read()
++            if not raw:
++                return {}
++            data = json.loads(raw)
++            if isinstance(data, dict) and "costs_ms" in data:
++                data = data["costs_ms"]
++            out = {}
++            for c, row in data.items():
++                if not str(c).strip().isdigit() or not isinstance(row, list):
++                    continue  # e.g. a "note" entry
++                row = [None if v is None else float(v) for v in row]
++                if len(row) > 5 and row[5] and row[5] > 0:
++                    out[int(c)] = row
++            return out
++        except Exception as exc:
++            self.logger.warning("DSV41 extended widths: ignoring cost rows (%s: %s)", type(exc).__name__, exc)
++            return {}
++
++    def _ext_ratio(self, w: int, concurrency: int) -> float:
++        """C(w) / C(5) at this concurrency."""
++        if self.ext_costs:
++            keys = sorted(self.ext_costs)
++            le = [c for c in keys if c <= concurrency]
++            row = self.ext_costs[le[-1] if le else keys[0]]
++            if len(row) > w and row[w]:
++                return row[w] / row[5]
++        return 1.0 + self.ext_row_frac * (w - 5)
++
++    def _ext_expected(self, entry) -> list[float] | None:
++        """[E(5), E(6), ..., E(N)] for a request (E(5) from the tier-1 history policy)."""
++        try:
++            E = entry.plugin.expected_tokens()
++        except Exception:
++            return None
++        e = float(E[4])
++        p = max(0.0, float(E[4]) - float(E[3]))
++        out = [e]
++        for j in range(self.ext_k - 5):
++            q = (entry.ext_s[j] + self.ext_prior * self.ext_strength) / (entry.ext_r[j] + self.ext_strength)
++            p *= max(0.0, min(1.0, q))
++            e += p
++            out.append(e)
++        return out
++
++    def _ext_best(self, es: list[list[float]], concurrency: int) -> int:
++        """Best common width in 5..N for the requests whose E lists are `es`."""
++        best_w, best = 5, sum(e[0] for e in es)
++        for j in range(1, self.ext_k - 4):
++            w = 5 + j
++            if self.graph_index.enabled and not self.graph_index.in_full_graph(concurrency, w):
++                continue
++            sc = sum(e[j] for e in es) / self._ext_ratio(w, concurrency)
++            if sc > best * self.ext_margin:
++                best_w, best = w, sc
++        return best_w
++
++    def _apply_ext(self, result, requests, concurrency):
++        if not self.ext_k:
++            return
++        entries = {rid: self.active.get(rid) for rid in result}
++        ok = (
++            0 < len(result)
++            and concurrency <= self.ext_max_conc
++            and all(
++                e is not None and not self.is_disabled(e) and result[rid] == 5 and e.seq >= 1
++                for rid, e in entries.items()
++            )
++        )
++        es = [self._ext_expected(e) for e in entries.values()] if ok else []
++        if not ok or any(x is None for x in es):
++            for e in entries.values():
++                if e is not None:
++                    e.ext_w = 0
++            return
++        # No clamp to the requests' current spec_token_ids: they were drafted for the previous step's
++        # draft budget (5 until ext starts); draft_budget() returns ext_w so the next step drafts w
++        # tokens, and the scheduler truncates [:limit] when fewer are available.
++        w = self._ext_best(es, concurrency)
++        for rid, e in entries.items():
++            e.ext_w = w if w > 5 else 0
++            if w > 5:
++                result[rid] = w
++
+     def retained_limits(self, requests):
++        if self.ext_k:
++            res = self._retained_limits_base(requests)
++            if res and len(requests) <= self.ext_max_conc:
++                ws = {
++                    (e.ext_w if e is not None and not self.is_disabled(e) else 0)
++                    for e in (self.active.get(rid) for rid in res)
++                }
++                if len(ws) == 1:
++                    w = ws.pop()
++                    if w > 5:
++                        for rid in res:
++                            res[rid] = w
++            return res
++        return self._retained_limits_base(requests)
++
++    def _retained_limits_base(self, requests):
+         conc = max(1, len(requests))
+         result = {
+             r.request_id: self._clamp_in_graph(self.active[r.request_id].k, conc)
+@@ -406,6 +549,7 @@
+                             and e.seq >= 1
+                         ):
+                             e.plugin.trimmed = True
++        self._apply_ext(result, requests, concurrency)
+         return result
+ 
+     def scheduled(self, output, residents, concurrency):
+@@ -574,6 +718,25 @@
+         self.trace(dict(event="feedback", **event))
+         if not valid:
+             return
++        if self.ext_k:
++            dec = entry.plugin.decay if hasattr(entry.plugin, "decay") else 0.95
++            for j in range(len(entry.ext_r)):
++                entry.ext_r[j] *= dec
++                entry.ext_s[j] *= dec
++            if drafted > 5:
++                self.ext_steps += 1
++                self.ext_hist[min(accepted, len(self.ext_hist) - 1)] += 1
++                if accepted >= 5:
++                    for j in range(drafted - 5):
++                        entry.ext_r[j] += 1.0
++                        if accepted >= 6 + j:
++                            entry.ext_s[j] += 1.0
++                        else:
++                            break
++                event = dict(event, k=5, accepted=min(accepted, 5), timing_valid=False)
++                if self.ext_steps % 2000 == 0:
++                    self.logger.info("DSV41 extended widths: %d ext steps, accepted histogram %s",
++                                     self.ext_steps, self.ext_hist[: self.ext_k + 1])
+         try:
+             entry.plugin.observe(event)
+             entry.fresh = True
+@@ -594,6 +757,8 @@
+             return None
+         if entry.k == 0:
+             return 0
++        if self.ext_k and entry.ext_w > 5:
++            return entry.ext_w
+         if not getattr(entry.plugin, "trimmed", False) or entry.k >= 5:
+             return 5
+         if self._batch_target_k is not None:
