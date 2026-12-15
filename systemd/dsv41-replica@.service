@@ -1,0 +1,24 @@
+# Example unit: one instance per replica.
+#   cp systemd/dsv41-replica@.service /etc/systemd/system/
+#   systemctl daemon-reload            # only while no replica is booting, see README (troubleshooting)
+#   systemctl enable --now dsv41-replica@r1
+#   systemctl enable --now dsv41-replica@r2   # after r1 is ready
+# Adjust the paths to where this repository and serve.env live.
+[Unit]
+Description=DeepSeek-V4.1-Flash replica %i (dsv41-sm80-hostkv engine)
+Requires=docker.service
+After=docker.service network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=SERVE_ENV=/opt/dsv41-flash-a100-recipe/serve.env
+ExecStart=/opt/dsv41-flash-a100-recipe/serve.sh start %i
+ExecStop=/opt/dsv41-flash-a100-recipe/serve.sh stop %i
+# warm (1-3 min) + engine boot (5-10 min, longer on the first start) + warm again
+TimeoutStartSec=5400
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target

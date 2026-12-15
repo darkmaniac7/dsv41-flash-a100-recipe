@@ -1,0 +1,1260 @@
+{
+ "format": "ou-index-delta/1",
+ "description": "Index delta for the OpenUncensored overlay: these tensor names move from the official shard ('from') to overlay_file; every other entry of the official model.safetensors.index.json is unchanged.",
+ "base_model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+ "base_revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+ "ou_edit": {
+  "repo": "OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored",
+  "revision": "9b1a13fd6656c47aab4b6e0031e504b1db046ad6",
+  "file": "edit.safetensors",
+  "sha256": "5878ee0fcd0e795c25272789bcbc1cf898f1eb9c04a4df4bfdb2e1e9146137f5"
+ },
+ "edit": "W' = W - s * B B^T W per matrix (OU basis B and strength s), float64, re-encoded to FP8 E4M3 with the original UE8M0 [32,32] block scales (raised only where a block overflows) and unbiased stochastic rounding",
+ "seed": 20261214,
+ "overlay_file": "overlay-ou.safetensors",
+ "overlay_sha256": "a2f35ca387ae447e47719f419902eebe4445638a1e70a80e0ecc8dc94bac7dc0",
+ "overlay_bytes": 1697741928,
+ "tensors": 124,
+ "remap": {
+  "layers.0.attn.wo_b.scale": {
+   "from": "model-00003-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "10c338db65d476991b62fd87a139f322819d911885695d1b83a42af552c37205",
+   "overlay_sha256": "2356f4f01e8cbaefafcdfa96c5012c1785d8b742ab4bf0d3e2a1b572aefd7469"
+  },
+  "layers.0.attn.wo_b.weight": {
+   "from": "model-00003-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "c9ba7d913b475cd30cb4e07151265573066bfcd23b4cc3ee5fa9d7f14477739d",
+   "overlay_sha256": "8bca0717b51607817c155b1e329af5e3d3c3f65c77db6925a7c2e48e495cf54e"
+  },
+  "layers.1.attn.wo_b.scale": {
+   "from": "model-00004-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "895a0d822f415f7ccf14e38be66ed66fad70a1c283bc36e7d23e841c3c9692c6",
+   "overlay_sha256": "8ab22977e7ce01787d857f4ca1efd0bb88139ed0e3c971a73df92c335763ac2f"
+  },
+  "layers.1.attn.wo_b.weight": {
+   "from": "model-00004-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "55fa032b74fbdb0c11b2f52d3f65e4ebf255e527a2490b908d595d3c7b33d99c",
+   "overlay_sha256": "f61a32e6a6797d93ff949f3dcd63563350fa751be6570f4bf3103d176e083242"
+  },
+  "layers.10.attn.wo_b.scale": {
+   "from": "model-00013-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "d502c1367bda2bce8f9103c38e54e9d55fa75f6f5e54a0b15082c0ee53621591",
+   "overlay_sha256": "38966a6b14df4ea1039c56813212701eedcb1511b27bcc847db037e6017b48e4"
+  },
+  "layers.10.attn.wo_b.weight": {
+   "from": "model-00013-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "8da011065f6553af5e3febcf5cd4f46bdb994ec2ab3f269b8e67d6ad78ded96f",
+   "overlay_sha256": "6748bfb9ba347b99abb1bbb89dd967754d70969ca17cd3db43d23ff2dc35e6c3"
+  },
+  "layers.10.ffn.shared_experts.w2.scale": {
+   "from": "model-00013-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "69a9fd3b187a81f6394ba4e241e7f492c3092461b53065b4fb054909b1616eb8",
+   "overlay_sha256": "b6f715b95533c6524b68b3f37f4194f75340a5ddf9987a66152ea58a5fb25438"
+  },
+  "layers.10.ffn.shared_experts.w2.weight": {
+   "from": "model-00013-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "2a47b85f8f5feab3f2565c85bab9ea50f651b8d1fe79ac6ff63d8526dad4e4db",
+   "overlay_sha256": "f6a98784b0d22803196be13e4ff62adec9bdfddbe58815c357469cdc1c9aff6c"
+  },
+  "layers.11.attn.wo_b.scale": {
+   "from": "model-00014-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "0a0caf528ebf97c6d99cfda1d6f17cc13ca9a857c10a2e3b223c0bc423d41117",
+   "overlay_sha256": "269e5ab699c1d0e48a0484ca3d2f21925dc06b331b6300cb097a1d085f2e6658"
+  },
+  "layers.11.attn.wo_b.weight": {
+   "from": "model-00014-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "2a24e44ab103b08dd93d42041edb95d7c751052642378aa631e43686118921f3",
+   "overlay_sha256": "5b145fb9d0caa771fb351ac5d056da524c047a4842456e56b65cdd7de9a321c6"
+  },
+  "layers.11.ffn.shared_experts.w2.scale": {
+   "from": "model-00014-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "8183b6ff0c75fd7c29848528f1c6ca6b5854f169f96e59a4a5891acb497f6c83",
+   "overlay_sha256": "229d061931220610d71483e10a0d4f39e810dcf48f0c6ed1c6e5468619730b0f"
+  },
+  "layers.11.ffn.shared_experts.w2.weight": {
+   "from": "model-00014-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "e9c718163349ba9bfc59de1a5707c1f39453a1986c7a7ceaa931f346cedde9d2",
+   "overlay_sha256": "37a815147d1d2648d1edf13444eb62319f51c7373ae43460d64352ca11c02d79"
+  },
+  "layers.12.attn.wo_b.scale": {
+   "from": "model-00015-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "ec602f82410da14fe71bb8b7ff984446a4f0742f17fac4c665b7803bf44834fb",
+   "overlay_sha256": "27f5597df77bb7df1d48e0b16db1cc088050a451925025d6876145de6ea33575"
+  },
+  "layers.12.attn.wo_b.weight": {
+   "from": "model-00015-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "0c582781d7e8429372c582dc3c9b570ade2c2ce1fd616f9f9c4d383ebf5c492d",
+   "overlay_sha256": "66dd3b153b1b93674349ae81a7898df49c9c8c3b51118e0a0c9b22c76a42b37d"
+  },
+  "layers.12.ffn.shared_experts.w2.scale": {
+   "from": "model-00015-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "69200aba268c235308fe8ffb431c686b72cf892c4424f17a4a9dec1cce67a677",
+   "overlay_sha256": "fa3c7e6c14db0a448902959f2ca6c5473c01e5de11427e4bff5af7a3d3cd5868"
+  },
+  "layers.12.ffn.shared_experts.w2.weight": {
+   "from": "model-00015-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "909e98c3ad55f8055e0ab8ef2c4ea900cc5421de3a55488957708eef8b6a3ead",
+   "overlay_sha256": "ac367cbc229663678c795df32c4b89ef6d28bdacd70ad2914dc838e0dc1146bf"
+  },
+  "layers.13.attn.wo_b.scale": {
+   "from": "model-00016-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "0290841a318ab691cfad1b3144914d74105e12210a40a11bc433b461e8c66b4e",
+   "overlay_sha256": "6a55d3700f4b339a24214d7d233a8b001512a9133379c60fdc63f62391e32c37"
+  },
+  "layers.13.attn.wo_b.weight": {
+   "from": "model-00016-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "5de09bb3792ed7c4ed93b33ec9f3c72c12cd81c3db63a3aab39f078d70d9d5e5",
+   "overlay_sha256": "c536524c49a62e842ea4587703d8260672a87c1857c28c4cf96c45ce468eb51a"
+  },
+  "layers.13.ffn.shared_experts.w2.scale": {
+   "from": "model-00016-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "9cc0d596b273a255dfee8a79a6e7563190089f855039a9f14d84cca0c5c0e915",
+   "overlay_sha256": "03bab7d636c3084147f5817896ebd18f1840533ac15f2e759986077e5d6a95fc"
+  },
+  "layers.13.ffn.shared_experts.w2.weight": {
+   "from": "model-00016-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "5ef4d5fa9ab0c027b12e09d07173ea469409b210b25e7650a2b574b4a8c22628",
+   "overlay_sha256": "2a4f4c34ef8f4f693c7afb05a6af688eae11ad1f57f54df63f0410bf3368c010"
+  },
+  "layers.14.attn.wo_b.scale": {
+   "from": "model-00017-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "06e2522bad556e3bc8f9bdfbb0ffb68eac2ed246ab5515863c0cd1d6f59ad5b6",
+   "overlay_sha256": "6ab447e03421b95ac10f0bf95d41ca563cf43358234292dfea674411837fdaa6"
+  },
+  "layers.14.attn.wo_b.weight": {
+   "from": "model-00017-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "772259b8a1502e8ce50d3d1456f2f9b137644b2c0001ff65ba574b25c7bd7613",
+   "overlay_sha256": "0c93531afb953db6cfd54849ec08549a37330ff98c6d3405cef9f54b3496990c"
+  },
+  "layers.14.ffn.shared_experts.w2.scale": {
+   "from": "model-00017-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "58332807644211755a5c0c44cf07c7695b969954674db044d96168a548a4aeb5",
+   "overlay_sha256": "ddfe6be930ab3a3e9328ded4aae9f829af82705fe8d9a60905032f3eec80c391"
+  },
+  "layers.14.ffn.shared_experts.w2.weight": {
+   "from": "model-00017-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "b2df49ee072f4dcef472ec0fbfab282440488f029d5de2e6d4aa8d39d8752bc3",
+   "overlay_sha256": "d19c2abdfa8ae6d4f70102f645f6f9b2eb339d37b4605337ed814f2c90ea4051"
+  },
+  "layers.15.attn.wo_b.scale": {
+   "from": "model-00018-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "d88c7ff87dc90f4e63af83a60ca3a7388acebe951e2e4137d421540cec92fbfc",
+   "overlay_sha256": "9b0ba4db447b281695f55a433931a7248037aa1ec9e101bf4db4c0f880b70b50"
+  },
+  "layers.15.attn.wo_b.weight": {
+   "from": "model-00018-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "0a3d4c3f520ca4b0594790dd5ef515d1e43e4dcc4295addebebfa74c8f62c04f",
+   "overlay_sha256": "32740025ff175d78fecdfc531b2a4fc323140e876282779572fc21ce9fd8750e"
+  },
+  "layers.15.ffn.shared_experts.w2.scale": {
+   "from": "model-00018-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "54cff13226ed8356ebfd3e1399bdcb4fe380028814b55d51cfb68d15a692c665",
+   "overlay_sha256": "24a2237b4faf7b56d760ea08f70f9f2dee8348bd5eceb98f5ed727ba51c3f582"
+  },
+  "layers.15.ffn.shared_experts.w2.weight": {
+   "from": "model-00018-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "6931fda41d8b387887754cc84db72b9dec4547d0e75436dc70de5f5a1cb0bdf8",
+   "overlay_sha256": "67c86364fa3738336426f1d6470406a2cd2a541a05cd1d9b82e8783f049025bd"
+  },
+  "layers.16.attn.wo_b.scale": {
+   "from": "model-00019-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "6cb8ba9580d0324edae3d3bfc3828830e3eb2a3fc3bdaba8474c07e3919261cb",
+   "overlay_sha256": "19d3de96db5cd99b7fcd880c63dc6dc999f1cf04f6ac464689b4ccf2d9efa7fb"
+  },
+  "layers.16.attn.wo_b.weight": {
+   "from": "model-00019-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "efad5811ed146c9ff34d29d513a7bceacfa6dd0f6d3116432e3cde2fedb44a32",
+   "overlay_sha256": "06944eef2efb60d479be2f615bc48edd0a8148ce9fcefab76d33225a2f48f59f"
+  },
+  "layers.16.ffn.shared_experts.w2.scale": {
+   "from": "model-00019-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "d01a56da6db6f47af31c720a128672397faa22cc63858ef5b9628120c55e0712",
+   "overlay_sha256": "af893e1d06798856013dad656567f4b5748073e337a3715348937ff0bc4348df"
+  },
+  "layers.16.ffn.shared_experts.w2.weight": {
+   "from": "model-00019-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "b4612b7d83dcb62dc0995806feb84076b2bc3ec142651ac8f876063839f92d1f",
+   "overlay_sha256": "a7f47f953fd949603cce57231b62cb07860ee18636ada26decf1a51f09cabb6d"
+  },
+  "layers.17.attn.wo_b.scale": {
+   "from": "model-00020-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "64f9b3864b039c321f5bdf6c49599a75d55187993f48a88207e1b1acaf43c826",
+   "overlay_sha256": "65b21d380ef98b33900010fe6c7178aa76397139f9ee9ab9a4cdbb636da46e4c"
+  },
+  "layers.17.attn.wo_b.weight": {
+   "from": "model-00020-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "456ca7a642713c6aa027804ade97ad8d1140372298ec4c80fdd651db27afb760",
+   "overlay_sha256": "5b5fff0b3bf01d7fecd7126c7dde50577f054fcc354f49a0d68f459140b00c27"
+  },
+  "layers.17.ffn.shared_experts.w2.scale": {
+   "from": "model-00020-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "be4a78f17b24819016952525802aede24a25f4c6304f994f4e917de6e931cc2c",
+   "overlay_sha256": "e5d34a3c576105ccc0c371a898a6c2846a906aa58c6c4ef1097b3c4735475146"
+  },
+  "layers.17.ffn.shared_experts.w2.weight": {
+   "from": "model-00020-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "b63daa7178c8c89ef431a02a7110b4f0e1a2dcbc285959e8f7a3bb11bc1a3b4f",
+   "overlay_sha256": "cc4893aabdf0a3ce7db134dfa5710d909a991ab80d9584cf54980b0beab20712"
+  },
+  "layers.18.attn.wo_b.scale": {
+   "from": "model-00021-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "c29a34d4344260a5eafcecf993733f1aed8c0c64ec251e88ac386d0780f006ad",
+   "overlay_sha256": "27f2256ef05049719b9323969b8b06c87b240bea951d4a62a660beefb308fc07"
+  },
+  "layers.18.attn.wo_b.weight": {
+   "from": "model-00021-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "89293e3bfb5b976330672e741c5317fdd836f5edff2d68b280001be998209828",
+   "overlay_sha256": "43e6584d6e7d08b666664a5c4702a9b9178b778a7637b64dbc63e63c6c5108f1"
+  },
+  "layers.18.ffn.shared_experts.w2.scale": {
+   "from": "model-00021-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "d2c818ed5060cb17495ee0417a034a14003918268ef527cfaec52061e962d9e2",
+   "overlay_sha256": "8a5fa8c1bd25a704f7e887857152de9b4812844d32b4e9510e9055bf8ff91122"
+  },
+  "layers.18.ffn.shared_experts.w2.weight": {
+   "from": "model-00021-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "0a4163ea404645e1010aff5a77118f331df0f8b66f2068bac8b250d1fd749965",
+   "overlay_sha256": "1a51baba9859a81f8a89dbf76d42645bbc412694efc531edd49916feaa38b7e9"
+  },
+  "layers.19.attn.wo_b.scale": {
+   "from": "model-00022-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "a5420c7070fb34a99873440b02fead2b87bd265696c1e35b1860c78437b1e994",
+   "overlay_sha256": "f1b12cd11bb5b9047c1ba2380fc5d91daf6867ca243d61aa9112d03f721b6384"
+  },
+  "layers.19.attn.wo_b.weight": {
+   "from": "model-00022-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "cc83126fe189754064c3690d698f3b970f3ab5e713b49f9cdb23465a10f60fe0",
+   "overlay_sha256": "4fc956e47ac67a51dcfd37d19c6d1e18aa60da76753520ebd70f454d773f4af8"
+  },
+  "layers.19.ffn.shared_experts.w2.scale": {
+   "from": "model-00022-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "ca36c15f6623c6ed4b8345255caa5ed176e0bfbc47f0db4d601a2abacfb34da1",
+   "overlay_sha256": "02915ec7c99f9ecaa94d32575c51012de3aac9b7b91dd40d7d36bcf8c9a32c28"
+  },
+  "layers.19.ffn.shared_experts.w2.weight": {
+   "from": "model-00022-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "d093e787a543045275fc8c60ee9488cf7fa258acc38143906dca01a54440ec39",
+   "overlay_sha256": "d9b765f6d7f0bcd8869b41c31ab237921f0a9c11d84d0fa961936aa9dda50490"
+  },
+  "layers.2.attn.wo_b.scale": {
+   "from": "model-00005-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "ddbd2ee3828402323662acc29153606430daa996a52e036d92a3790417d1747a",
+   "overlay_sha256": "becfba7c94bafe9ef76539312714465b4c81a1967daaf210914a0c402a81027a"
+  },
+  "layers.2.attn.wo_b.weight": {
+   "from": "model-00005-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "96601a7534ecc736944816d4e6ccb8d0b159f909ea09e848cae9cd355ac88ce7",
+   "overlay_sha256": "b792ea7997e4f72abd3d18ed28897bec3a0be844f014646d63344d96bff1edd7"
+  },
+  "layers.20.attn.wo_b.scale": {
+   "from": "model-00023-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "f8536339cafe6d004a9d6d4401fc7da933570edfbc9fdb39c4d0fc52773269bd",
+   "overlay_sha256": "f91b3f9619eeefd78ea09faa93982ccda90ce891cae4ffe7933bfc9523650240"
+  },
+  "layers.20.attn.wo_b.weight": {
+   "from": "model-00023-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "b3cb87c9437c13e8043b781c7b1def1eb6c5136ddc5ebb7917e58a357693da7c",
+   "overlay_sha256": "008a0af60bca579a3ac44569276f344d255e0a33383d1df04ab1e8365a9ed57d"
+  },
+  "layers.20.ffn.shared_experts.w2.scale": {
+   "from": "model-00023-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "741c9d07becf689f32a36dbe15141f18ae4ab4880e0cf12e826f2bbfbbbdb1f0",
+   "overlay_sha256": "181d8b6dc12b291918d79c5a5297590d55c1111d1126074c01b5bca3bb6b69a6"
+  },
+  "layers.20.ffn.shared_experts.w2.weight": {
+   "from": "model-00023-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "a4dcfbf9601153b44cf6524c003a8c8ae027273f57989b3c5120c40c1383959d",
+   "overlay_sha256": "f7b39b0f8192e54861d8dc2eb34696bfe845c20b9b23915b5940131869f48ab1"
+  },
+  "layers.21.attn.wo_b.scale": {
+   "from": "model-00024-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "3d3fd1429b548a8c270f1e0e3f805a61d90a3e17a43e95a9fba204149c72e87a",
+   "overlay_sha256": "74654cf416907af295f1fab49f57cb3a2b542928f629866ce4e06f50728943e2"
+  },
+  "layers.21.attn.wo_b.weight": {
+   "from": "model-00024-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "e73e355580db9b0e2d15f820e09d1f70b8e633ee557e3d858ddadbcd066d06be",
+   "overlay_sha256": "b8dde6289ff82f1837199b3585df7ed045e0c57261dd2650ed16d4b0f1819e66"
+  },
+  "layers.21.ffn.shared_experts.w2.scale": {
+   "from": "model-00024-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "d6c2fb05640bc00b2e2446f5ee634e3f66aa2f85b928fbb005b72e2caf68a342",
+   "overlay_sha256": "d874dfe3f609bb537328f1f8b9a10e349ab366dad002b426ffbbc3a9584d5e17"
+  },
+  "layers.21.ffn.shared_experts.w2.weight": {
+   "from": "model-00024-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "573f4e5b7307d59318e15fdcb1e0d34dbbd32f5c9b38df3badf8068ae4a86c1d",
+   "overlay_sha256": "8fd5df2911911d17ae41d19b570e73cbc9e1bef3adf52fdc3152738e5ec5a47c"
+  },
+  "layers.22.attn.wo_b.scale": {
+   "from": "model-00025-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "f49b1eaaf282f0b3c33a406a9d326b4161af9a858cedf7e17a75264278f1d89e",
+   "overlay_sha256": "025c453696db471445b54be4721d36791207faed59f9386137615d4a2406b6fb"
+  },
+  "layers.22.attn.wo_b.weight": {
+   "from": "model-00025-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "a7dac5c0688315b68bd5c86b2598a0afc0fda39cbf68198cdd14f5b078c1fd72",
+   "overlay_sha256": "6af398e6f325eb98f1fb3334c1df29966c8fa16cf95705beef8de7ff0d555aaa"
+  },
+  "layers.22.ffn.shared_experts.w2.scale": {
+   "from": "model-00025-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "9cd08a24b7f96b067bf9259b4eccf779534cff5c816c9ce0a2ae39931cfc985c",
+   "overlay_sha256": "f0d6253fa9d8368afb4a8127481cb51a4f4b35ce4356ef834e13378a2a977ea1"
+  },
+  "layers.22.ffn.shared_experts.w2.weight": {
+   "from": "model-00025-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "44dfd6b27ae2b524e6d54ec0ae7308fbc434841332b3f2a76d7fc6c5788f8e27",
+   "overlay_sha256": "11f3130cb7d3b636b90ea4ff24a28786765ba456b46aead96d91ab7892f8ebe4"
+  },
+  "layers.23.attn.wo_b.scale": {
+   "from": "model-00026-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "721a689619e8b2c55f25cfbd9e04611f0b0a18447be39816cc0dff6d4ac11455",
+   "overlay_sha256": "d9f02af889647926d52023002c4f48e651d04f4a3a8fda15e42ac092006c2ee4"
+  },
+  "layers.23.attn.wo_b.weight": {
+   "from": "model-00026-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "fa5e68e836263c4201920881ef53c66d9d688661fecdeda9d691690e7708fd5c",
+   "overlay_sha256": "58621449def687f9b5afaf40e607eb0f649706f6b2518f0bfcf68866f0661d28"
+  },
+  "layers.23.ffn.shared_experts.w2.scale": {
+   "from": "model-00026-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "30d6bd55d6448ce699d2431a07e53f552fab577753e2410a6b949964cacb378b",
+   "overlay_sha256": "92aeb1cee316e53f319963fafdfcde34682b00d49ca31a40e542eb306686a725"
+  },
+  "layers.23.ffn.shared_experts.w2.weight": {
+   "from": "model-00026-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "3c3f20a181e51f422aa4bb1f404d0f80fb95ec18994b445c45688085bbf3fd43",
+   "overlay_sha256": "e9e171b2fa7b2601d665970bfe46d095cefab0799be0460a60fdd212a3eba244"
+  },
+  "layers.24.attn.wo_b.scale": {
+   "from": "model-00027-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "86f66b77d0577f08df2807f8b047c81b314211f00be0ddc0a0ecbf0289745285",
+   "overlay_sha256": "79c711a5495f157255e6eebe4b080840091ebde0d1d0d74d934f4ef47870c1e5"
+  },
+  "layers.24.attn.wo_b.weight": {
+   "from": "model-00027-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "ea3342ea9153a2b0cdb1223ff1ce9f8bee81bc9d6d7721bd785c2acae4185278",
+   "overlay_sha256": "392f6cc9b84c3c864b1d3622c2caba2905e28a5b5f3bcb3090433ab1aa86d27a"
+  },
+  "layers.24.ffn.shared_experts.w2.scale": {
+   "from": "model-00027-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "a97142878a96f217e3c461cbc0c19829c301aca1077b5c9b36b3e9d28f702c51",
+   "overlay_sha256": "f6a9bb150b142b85901b862086a0f641d27aefc03294d867acac2dcda58aef5c"
+  },
+  "layers.24.ffn.shared_experts.w2.weight": {
+   "from": "model-00027-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "d57bed855b81dc737b74044d78e4d4e9078fb743703549b12270ce1e81a614e8",
+   "overlay_sha256": "da26bcee24f2fc5791577c4d6a12a3dd623252c4249b369278d768cd8f2b454a"
+  },
+  "layers.25.attn.wo_b.scale": {
+   "from": "model-00028-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "c0af57105b322bc7389949bb100fcffc86b34a2c0428191348effb98fb1be88b",
+   "overlay_sha256": "a80c9791c73f7274e3d030979fa233dd12b50d99c3a4aeb0d32426006ec7592a"
+  },
+  "layers.25.attn.wo_b.weight": {
+   "from": "model-00028-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "f4390bb2888aee90f8b1697211bd572749434b1c90a77c04172502799506eaa5",
+   "overlay_sha256": "32fcd6e6b16b1e70faf8cd1211c36f9f0d1ab62f61cea318be903f8c6d6f5e6c"
+  },
+  "layers.25.ffn.shared_experts.w2.scale": {
+   "from": "model-00028-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "ebd735eb27f63146b5aebd82861ca2758dbdb3ea5221122407864f2175e1bd0b",
+   "overlay_sha256": "39a262bf0bf74a67db459bb7af4e9769ff12eb23b3d6c360edefc93523123d76"
+  },
+  "layers.25.ffn.shared_experts.w2.weight": {
+   "from": "model-00028-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "f3d42b4bf2afd82e6dccb911f5f9ecab0f03587de097989c539f50ac8e11b183",
+   "overlay_sha256": "b022822da6fdc5a43e9060baace7064e9d6f77309156f72232eabca2b0415c9f"
+  },
+  "layers.26.attn.wo_b.scale": {
+   "from": "model-00029-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "be636d385c7f04a218a852c2c5d41ad58cc7051c0ccacd77e9df0f078f55c192",
+   "overlay_sha256": "ba0c007ae71d602c08f3750dee1709775b975cf2d81533e7da0124fef1b15d0f"
+  },
+  "layers.26.attn.wo_b.weight": {
+   "from": "model-00029-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "395fbb645e2c964460bf407bd38e60baf09ec672807ea183b8da094e89a259e0",
+   "overlay_sha256": "3aeb6458d19f5dd0169af3ce2f7da20cbbb792b2f556ee6a100a77ee3944eaed"
+  },
+  "layers.26.ffn.shared_experts.w2.scale": {
+   "from": "model-00029-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "5c5ce3b33b21cd9cb8d09d9c21fd015c1c1be8bdb0a110f44636a8739aec58ac",
+   "overlay_sha256": "bc22c25b9249e2e7c94ddc49b6f56b6c1f0cb7f6a45e3241133ea07476f8c932"
+  },
+  "layers.26.ffn.shared_experts.w2.weight": {
+   "from": "model-00029-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "c88473000af575f91e7fad95bc50862de62e92382347a55527f6f1f22e49f318",
+   "overlay_sha256": "d9d0d02081b19eb1d4bf4eb69e854450f535b5a5f5e583abfca7c003cc7d2ca9"
+  },
+  "layers.27.attn.wo_b.scale": {
+   "from": "model-00030-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "29d6ac0b267b11be908531a6d38141a201bed92bf452a4a2b106489f92cb1ce8",
+   "overlay_sha256": "cfe047581eea21513a46ed2a8dc0c5e9e566a859c97eb32a31b567018af1753a"
+  },
+  "layers.27.attn.wo_b.weight": {
+   "from": "model-00030-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "8b72d1b4882b6d4ca1f8df4eab6d06a433ac281b40982e577bdc144fcf05e04b",
+   "overlay_sha256": "d741c2bdb30def45491a2244c30746650edfb05e6985f54bc91ad02f4ddaf977"
+  },
+  "layers.27.ffn.shared_experts.w2.scale": {
+   "from": "model-00030-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "ce1e177eeb99de5ba447320c93c4ae93846b50dfef578e80521f79f5ecd91dd4",
+   "overlay_sha256": "3af6f13a4c4b403382ac91c720ff5e83536d3a8bdd04b2694ffd0636386eeb82"
+  },
+  "layers.27.ffn.shared_experts.w2.weight": {
+   "from": "model-00030-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "5c69f2da8cce91071fa8f9543c9c2ced55c9a5643cf8920b58d294f6d83cf6cc",
+   "overlay_sha256": "8f440355ee034e116b66d9d1dd6865456139bf048d2d17b18e0b019bd7af2f44"
+  },
+  "layers.28.attn.wo_b.scale": {
+   "from": "model-00031-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "ca33300cf7d3dd1c9b08d52a6fb308936b327b912dbfb44a8bf03aab11a3c12b",
+   "overlay_sha256": "21b28dada1d49f7f41292c867105c44c2a1adb0f660eea2ea303d6e8aca078d0"
+  },
+  "layers.28.attn.wo_b.weight": {
+   "from": "model-00031-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "7f78c4717b10e01f6ece272141afbda29c33ff25d987707156cf2d574f17a3c7",
+   "overlay_sha256": "84d40118c944f6165291a4f18763b20502a66602d3c11152d7ee8bf568c6341e"
+  },
+  "layers.28.ffn.shared_experts.w2.scale": {
+   "from": "model-00031-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "53da276e06f8e37b6087690d40a76d400145eb09ab7588c553a2e948ce204337",
+   "overlay_sha256": "4d07b8926a91993917b7d9bb0b7306171402e8d87b81e6a99370cd0b6dba5130"
+  },
+  "layers.28.ffn.shared_experts.w2.weight": {
+   "from": "model-00031-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "e002fda144a9a9d0dd201473f58342d06b555cbd72e98408ca85452c91ee9663",
+   "overlay_sha256": "62cad9b46075213642e1f99ae43b4b82d78b3f19a6117e134b96cce1fef3f432"
+  },
+  "layers.29.attn.wo_b.scale": {
+   "from": "model-00032-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "504732827cd5345e5ccfd0722fb52f7d9d5d62e1e96993e4bcfe7e70dffb8c49",
+   "overlay_sha256": "67023107f686d753b7b32b50471a6191d27f4bcb3bfe8680b07c6f724c2ba7df"
+  },
+  "layers.29.attn.wo_b.weight": {
+   "from": "model-00032-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "7c39c159159d9e1734178c681f9cd8f9fd787aa26ba7feb5581ba2976999cdfb",
+   "overlay_sha256": "044171d305236a6e8fbda610ab96196a5bc21beb322c84eef3412eddf2cdb244"
+  },
+  "layers.29.ffn.shared_experts.w2.scale": {
+   "from": "model-00032-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "a65cb9c77a32492935ed4ff76175579415cc28575d292200a0fa366a72cdd2f3",
+   "overlay_sha256": "900628d37e448d8ce2416247702b8e6132f2a8b7cc1cb44b70b24a0340bbfe7c"
+  },
+  "layers.29.ffn.shared_experts.w2.weight": {
+   "from": "model-00032-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "e6da74883009dab3cf282b3a4d70e3404edf71c056af96d1ae5b2048bdd471f9",
+   "overlay_sha256": "c890c9bdfe3faa33397637cd85f5a35573f77e1618cb4711ef8ed63f5d55de98"
+  },
+  "layers.3.attn.wo_b.scale": {
+   "from": "model-00006-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "548f7eed3c56d26f6a906618875fead5fa483e2add5e20d6301512f7f549adf8",
+   "overlay_sha256": "a8f23c133c7f923eba3ca0bdbc2186362802819a2cf77f5e537b42082754fc04"
+  },
+  "layers.3.attn.wo_b.weight": {
+   "from": "model-00006-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "8395afa3f5f5c88e938fe4294619d484654716e5ebabae081f16f2afe80fb124",
+   "overlay_sha256": "7e91e1a225e3ca3556ec589d74304d4cf2bbefd1a5aeb72d82bb837f45f2e221"
+  },
+  "layers.30.attn.wo_b.scale": {
+   "from": "model-00033-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "d9badc91f5fc65ae2338daa4162d9cafd7bc50e0573048058ceb7a5787ab6a20",
+   "overlay_sha256": "24ce61b32d4cad8bcdc6c81453b33bc0c8cb186770cb710e6775767d07e8213a"
+  },
+  "layers.30.attn.wo_b.weight": {
+   "from": "model-00033-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "d5c6175805cbe009433f8bf202e65c0758ad3432396095b029733f8d840a4e08",
+   "overlay_sha256": "c3e61f8bced8f7edbced05122b959927e85094acd2399f1f0fd72a1cc4a1a2cc"
+  },
+  "layers.30.ffn.shared_experts.w2.scale": {
+   "from": "model-00033-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "295bf01ab44a232f7c445a2b640357383ec22728252b64fb7a42c2d5f7f99968",
+   "overlay_sha256": "6be611b39f10921437cf2d7090543351dfbe2d0977287d5da5392463994d6220"
+  },
+  "layers.30.ffn.shared_experts.w2.weight": {
+   "from": "model-00033-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "4bee5a6302e32b80714a1e529b79915f13d9176db8a16f757fe59d5d78ff6744",
+   "overlay_sha256": "7917ae80d05bc4f9c96836afdd2514fec4112d1267f0f968db6b1cc82a648425"
+  },
+  "layers.31.attn.wo_b.scale": {
+   "from": "model-00034-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "7d0e3a226baeac5546d64040987a36cd4e66f5b525f4a3f0eba228703d1565a2",
+   "overlay_sha256": "d27318ccc9c6d9f6faa241f67008d0d4a1710e45713bd730077a606ac5292629"
+  },
+  "layers.31.attn.wo_b.weight": {
+   "from": "model-00034-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "8033fa15c7385cabc270f694e87821de2b1722dd4e10084555a80602244ec387",
+   "overlay_sha256": "15b64c84f67916c6982dd399d79d0099c103e50a9dfa0e29e2bb17d9f0e0c4b6"
+  },
+  "layers.31.ffn.shared_experts.w2.scale": {
+   "from": "model-00034-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "249d19b7a93dc61474b77e77d8bdfd9450395116ab7786b2ba7ec9ed216e4ae2",
+   "overlay_sha256": "eb01767002e62f38180f1a8155b7b2ab704e5cc6623070f97d7f1d2191764e9c"
+  },
+  "layers.31.ffn.shared_experts.w2.weight": {
+   "from": "model-00034-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "afa45e55478750186e4bf86a4ee62b2bf760445a0941e82f0860f4c3b11206dc",
+   "overlay_sha256": "96bc25caa8a4b8ad30709ca65d41a884fcc42376fce4864ccb78c6dd646d7842"
+  },
+  "layers.32.ffn.shared_experts.w2.scale": {
+   "from": "model-00035-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "16c7353ad0bb53a17ef4a692c38acf6160a74a3073264e8b4c24467599260423",
+   "overlay_sha256": "852ac15d64bf7f8bd5fa63fb0ccbded168f9498d180c8c5fee644592da7128bf"
+  },
+  "layers.32.ffn.shared_experts.w2.weight": {
+   "from": "model-00035-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "376d73ed950c0a5d0b017f87012d2fc7df290ecc64deabdbe93182c0d7a7df2a",
+   "overlay_sha256": "6da29a946ef174c58958a4258fed265320aac86837bcff14c674cbf36b798047"
+  },
+  "layers.33.ffn.shared_experts.w2.scale": {
+   "from": "model-00036-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "ccaa4c8c59af44a1611349dd9717d1899d3c95410e413f7e5a7b8cf2c23f9ca6",
+   "overlay_sha256": "f5427a47beae70018949f7f1b8a89855dc7be3334cd6c24a580cc8760ad581c3"
+  },
+  "layers.33.ffn.shared_experts.w2.weight": {
+   "from": "model-00036-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "1e631f69231a3e6fd01a0c479aebc733533bfce5b418d07cd5ea943990d15ba6",
+   "overlay_sha256": "98f8d5c1aceee83ce8e6d8c61a207ed3a60456d2671f4aa3fd9d268033f3549e"
+  },
+  "layers.34.ffn.shared_experts.w2.scale": {
+   "from": "model-00037-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "9c35b65e34b8c8dd3f7b6e683e005ff8bc2343f622436a22cecdeef55bd1c957",
+   "overlay_sha256": "bcc769a5d7f778f2e3fc27a53fecd8b80b3df829e27136eda93366770d2e8a21"
+  },
+  "layers.34.ffn.shared_experts.w2.weight": {
+   "from": "model-00037-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "b41c8bdba01cc65b68b167f9b3f9ba572d24e8741a483d81455cfd96e826a6be",
+   "overlay_sha256": "5c0f5331d8a24b3dda85411a59a351a01ef3e51e7ac0e58c3ac77cfb635f0696"
+  },
+  "layers.35.ffn.shared_experts.w2.scale": {
+   "from": "model-00038-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "fd2f01bfd0de087f4eac3df0644a274aeb8b1da5b737278506706885ce7920d8",
+   "overlay_sha256": "f10d215efe3350aec7f9790ab193f8d1037f37dae4b2ceeb25aabc2896fdeed6"
+  },
+  "layers.35.ffn.shared_experts.w2.weight": {
+   "from": "model-00038-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "2ca1c59a1c7f33df477902eaaab1a226980addd2cc2d0bb212a04757a51688f5",
+   "overlay_sha256": "274e69586e6b6e0ecfeab1e8277ace7595fa381b419168380ebc04a946266218"
+  },
+  "layers.36.ffn.shared_experts.w2.scale": {
+   "from": "model-00039-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "48ee415df3bc3294f53435162d0dce09d2fdc7b871700b0c87ed02da61425393",
+   "overlay_sha256": "ec89e0bbc9e627be2376c6e174f6487917b9d475f62c199f22d77300333c01ba"
+  },
+  "layers.36.ffn.shared_experts.w2.weight": {
+   "from": "model-00039-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "82c1288cea1187dc9492cbbc2a2ac6cbf3084962a4def7250923c7a587dbfcbe",
+   "overlay_sha256": "741ca59f2a66a3612d64292fe4adfbf0f00ddc7470daf6914acbbf6aafe2ccaa"
+  },
+  "layers.37.ffn.shared_experts.w2.scale": {
+   "from": "model-00040-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "bd728e653f0002822975dda6d1a0520826c3427a72fdc248ff4dbe4bc2b062c9",
+   "overlay_sha256": "80cb6825eb1fa03756b15085081c8c7f95df0fdfba6331a59264a49663170fb5"
+  },
+  "layers.37.ffn.shared_experts.w2.weight": {
+   "from": "model-00040-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "be0c8f1d9a4e1a940e281db21da7a436a1aa66ba6325a54401816823be677d1d",
+   "overlay_sha256": "5ff2bbf72bd0ff1f51d5b7ddbb5d463b6412ed9534d41abb2a4e70bd5c518bd0"
+  },
+  "layers.38.ffn.shared_experts.w2.scale": {
+   "from": "model-00041-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "7d23f5aa01e70fbaa27de3d7b8195a3a606aaf370995fb818f987b1da52b2bba",
+   "overlay_sha256": "ffe305dee89c4f4d1b860253028625353de3e45df6602bc1d1344ef9b517eabc"
+  },
+  "layers.38.ffn.shared_experts.w2.weight": {
+   "from": "model-00041-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "cc72efe42c7a087dd854dd68a429665a18c507e90b9daad704bf7bed462cbb55",
+   "overlay_sha256": "a475c8a05d711fc8763a4f9c1adf364d432c5d2787df759bf9a889b8aa95379a"
+  },
+  "layers.39.ffn.shared_experts.w2.scale": {
+   "from": "model-00042-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    72
+   ],
+   "source_sha256": "45368b82e748d3b835c0363f907b829fc0564b987a6bd4f7eaddfc39628d3941",
+   "overlay_sha256": "9869242f508015fa2cae89d4968ed7db51b9f2c928dffc0cfc168c8387b34f6a"
+  },
+  "layers.39.ffn.shared_experts.w2.weight": {
+   "from": "model-00042-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    2304
+   ],
+   "source_sha256": "cdf191b55f34dcd36a6fd2e0d07641cb4e9b56ada1c7a9b1320cb476151f2f6f",
+   "overlay_sha256": "840a76c698aea2310188996e0b1695650bac13c0bb62de74bb1debaf17a1b931"
+  },
+  "layers.4.attn.wo_b.scale": {
+   "from": "model-00007-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "7bedfcd25e5ef76071e98a1b5179f050040942fc9ec68b127692936294794db9",
+   "overlay_sha256": "16864b8196a2150edd06f36b24499ceba7fd85c0ac7280edf249296f52666d40"
+  },
+  "layers.4.attn.wo_b.weight": {
+   "from": "model-00007-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "621c9738a3f54b6f7adb3c3b071ce4382c3ed8da8de4684d32904a325fab3863",
+   "overlay_sha256": "153bbc7bb63931cb067b60c8d66b281d605f27b548f450d12cba6afa3d8b76ba"
+  },
+  "layers.5.attn.wo_b.scale": {
+   "from": "model-00008-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "1bbb709f82df1f989d8a29829d6c0f02dfc98cbea17532fc02f5a5fab8d36e11",
+   "overlay_sha256": "5b8f60bc3c5760be19923f4de3efdf482aa06da4cb930ac132c9912dd4c89674"
+  },
+  "layers.5.attn.wo_b.weight": {
+   "from": "model-00008-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "ff6bfaa0db40191d092e0f4f9a6ae336f26243156ed6ad0316e9460357beb628",
+   "overlay_sha256": "d16dbf2f1335254844d1aac5e569a4eab9e1636781ab87a4105767fc22c9da74"
+  },
+  "layers.6.attn.wo_b.scale": {
+   "from": "model-00009-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "d44ce6d6accf18e48e8c2892b4d53fee6c0177675671d014c379a9c56bbb22d3",
+   "overlay_sha256": "c8d6f5492ff6f867cb6c2c13cf0d8db07cb633513d81bf676e1dce862236e7f8"
+  },
+  "layers.6.attn.wo_b.weight": {
+   "from": "model-00009-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "5d8384f12aeb2acc063f97659144c2db8c8f7ce8a9131439c8a82d44ef5d581e",
+   "overlay_sha256": "d3680e34a9257b8276223608d9c49de58980275667539b904b589369a1f82d01"
+  },
+  "layers.7.attn.wo_b.scale": {
+   "from": "model-00010-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "bb4c20d48deeebf9e02930645d975b752f2189f2b21ec7119d8d4cd1fbe9a306",
+   "overlay_sha256": "9350f18a44489d073b8d8bc690e7cfacffe3d750f99347498ebd2d41537ddaa8"
+  },
+  "layers.7.attn.wo_b.weight": {
+   "from": "model-00010-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "83a6ebae1595046bf107132e940de9c7b057add15f008b63b37738f435a6ca7d",
+   "overlay_sha256": "49ba5514597b94d3c4e6d4478b36a7b1a3e91634b7f44e94061688ffc8c8699c"
+  },
+  "layers.8.attn.wo_b.scale": {
+   "from": "model-00011-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "f1c2f4f1db7b2c5811a8fc027246691ed3dee80536ec206c6c64384bce0a54e9",
+   "overlay_sha256": "0ae054f2a1d6cfacc1a7d915104cddcc04c550164d9ed2af8562dbc379fbac44"
+  },
+  "layers.8.attn.wo_b.weight": {
+   "from": "model-00011-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "8ba70e712be0f4eb6c4759f440922f586800d2ecddd196fba2a796f58dd58080",
+   "overlay_sha256": "7dd4defd1a79edc673bd89712638ad8fbab9a677b9984efea72b9faef97be8f4"
+  },
+  "layers.9.attn.wo_b.scale": {
+   "from": "model-00012-of-00048.safetensors",
+   "dtype": "F8_E8M0",
+   "shape": [
+    160,
+    256
+   ],
+   "source_sha256": "e2fcfe19eee48926d30e076a9e756781ada2fc9c7309f82ef09f426910b64f60",
+   "overlay_sha256": "5cda5ec720f4e9462aafedf5a09653b1af9ceff23943080434d7d308a0333d5f"
+  },
+  "layers.9.attn.wo_b.weight": {
+   "from": "model-00012-of-00048.safetensors",
+   "dtype": "F8_E4M3",
+   "shape": [
+    5120,
+    8192
+   ],
+   "source_sha256": "12c24cd7671f0cdbfe91d1c480074d9d7c421c262bc5feccd9fb550d7eade6fc",
+   "overlay_sha256": "f971d716e88e2b77069441f658507dc852f3019b7367acef571cd0a339f48926"
+  }
+ }
+}

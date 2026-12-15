@@ -1,0 +1,3 @@
+serve.env
+*.part
+__pycache__/

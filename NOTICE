@@ -1,0 +1,30 @@
+DeepSeek-V4.1-Flash-1214 on 8x A100 80GB PCIe (serving recipe)
+Copyright 2026 darkmaniac7
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+It contains no code of the projects below; it configures, runs or refers to them.
+
+1. dsv41-sm80-hostkv (https://github.com/domrockt/dsv41-sm80-hostkv), Apache License 2.0
+   Copyright 2026 the dsv41-sm80-hostkv contributors
+   The serving engine, used unmodified at commit d79c4c9d998440f07b51812e0482d608fb74c9cd and built from its Dockerfile.
+   serve.sh reproduces the engine arguments and environment that its scripts/launch.sh (build_command) and .env.example
+   produce, with the changes listed at the top of serve.sh. The Engram tables are written with its
+   scripts/prepare-engram.sh; the measurements used its bench/decode.py and bench/prefill.py.
+
+2. canoziia/vllm-sm80 (https://github.com/canoziia/vllm-sm80), Apache License 2.0
+   The SM80 integration of DeepSeek-V4.1-Flash and the base container image
+   ghcr.io/canoziia/vllm-sm80@sha256:048c1bfe5d8264a5c85e94e5b5699dff498290ca4803154804c2a58cfc65e714.
+
+3. vLLM (https://github.com/vllm-project/vllm), Apache License 2.0
+   Copyright contributors to the vLLM project. The inference engine underneath both projects above.
+
+4. DeepSeek-V4.1-Flash-1214 (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), MIT License
+   Copyright (c) 2023 DeepSeek. The model. Its weights are not part of this repository.
+
+5. OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored
+   (https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored), MIT License
+   The refusal-removal edit (edit.safetensors, revision 9b1a13fd6656c47aab4b6e0031e504b1db046ad6) that
+   build_ou_view.py applies to the official weights. OpenUncensored's release notes describe the edit basis as
+   following mrfakename's abliteration recipe for DeepSeek-V4.1-Flash, at 1.15x strength.
+
+Third-party software inside the container images (CUDA, PyTorch and others) is under its own licenses.
