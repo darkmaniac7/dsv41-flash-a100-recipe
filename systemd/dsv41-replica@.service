@@ -2,7 +2,7 @@
 #   cp systemd/dsv41-replica@.service /etc/systemd/system/
 #   systemctl daemon-reload            # only while no replica is booting, see README (troubleshooting)
 #   systemctl enable --now dsv41-replica@r1
-#   systemctl enable --now dsv41-replica@r2   # after r1 is ready
+#   systemctl enable --now dsv41-replica@r2   # 8-GPU servers only, after r1 is ready
 # Adjust the paths to where this repository and serve.env live.
 [Unit]
 Description=DeepSeek-V4.1-Flash replica %i (dsv41-sm80-hostkv engine)

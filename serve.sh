@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
-# serve.sh - DeepSeek-V4.1-Flash-1214 as two TP4 replicas of the dsv41-sm80-hostkv engine (4 GPUs each), 1M context.
+# serve.sh - DeepSeek-V4.1-Flash-1214 on 4x A100 80GB: one TP4 replica of the dsv41-sm80-hostkv engine, 1M context.
+#            With 8 GPUs, a second replica (r2) runs on the other four.
 #
-#   serve.sh start   r1|r2   (re)start one replica: warm the Engram tables, docker run, wait for /health, warm again
-#   serve.sh stop    r1|r2   graceful stop, the engine log is saved in $LOG_DIR
+#   serve.sh start   [r1|r2]   (re)start a replica (default r1): warm the Engram tables, docker run, wait for /health,
+#                              warm again
+#   serve.sh stop    [r1|r2]   graceful stop, the engine log is saved in $LOG_DIR
 #   serve.sh status  [r1|r2]
-#   serve.sh warm            read the Engram tables into the page cache
-#   serve.sh dry-run r1|r2   print the docker command, start nothing
+#   serve.sh warm              read the Engram tables into the page cache
+#   serve.sh dry-run [r1|r2]   print the docker command, start nothing
 #
 # Settings come from the environment, or from the file named by SERVE_ENV (default: serve.env next to this script).
 # See serve.env.example. The engine command line follows build_command() in the engine's scripts/launch.sh with
 # HOST_KV=0 and these differences:
-#   - no --privileged, no host network/IPC/PID: bridge network, port published on 127.0.0.1 only, private IPC with
-#     --shm-size sized for the RAM tier; --cap-drop ALL and no-new-privileges (HARDEN=1, the default)
+#   - no --privileged, no host network/IPC/PID: bridge network, port published on PUBLISH_ADDR (default 127.0.0.1; any
+#     other address requires API_KEY_FILE), private IPC with --shm-size sized for the RAM tier; --cap-drop ALL and
+#     no-new-privileges (HARDEN=1, the default)
 #   - GPU device nodes passed explicitly with --device (PIN_DEVICES=1, the default; see the README, troubleshooting)
 #   - usage statistics off; image URLs restricted to data: (no server-side fetching of URLs, no redirects)
-#   - RAM tier 24 GiB per replica, so two replicas plus the Engram tables fit in the page cache of a 377 GB host
+#   - RAM tier 24 GiB per replica (the engine's default is 48), so that on 8 GPUs two replicas plus the Engram tables
+#     fit in the page cache of a 377 GB host
 #   - Engram tables read into the page cache before docker run and again after /health
 set -uo pipefail
 
@@ -41,11 +45,14 @@ RAM_TIER_GIB=${RAM_TIER_GIB:-24}
 HARDEN=${HARDEN:-1}
 PIN_DEVICES=${PIN_DEVICES:-1}
 API_KEY_FILE=${API_KEY_FILE:-}
+PUBLISH_ADDR=${PUBLISH_ADDR:-127.0.0.1}
+[ "$PUBLISH_ADDR" = localhost ] && PUBLISH_ADDR=127.0.0.1
 START_TIMEOUT_S=${START_TIMEOUT_S:-3600}
 EXTRA_ENV=${EXTRA_ENV:-}
 EXTRA_ARGS=${EXTRA_ARGS:-}
 
 CMD=${1:-}; R=${2:-}
+case $CMD in start | stop | dry-run) R=${R:-r1} ;; esac
 die() { echo "serve.sh: $*" >&2; exit 1; }
 log() {
   local l; l="$(date '+%F %T') [${R:-all}] $*"; echo "$l"
@@ -69,6 +76,15 @@ check_settings() {
   [ -f "$ENGRAM_DIR/manifest.json" ] || die "ENGRAM_DIR='$ENGRAM_DIR' has no manifest.json (run the engine's scripts/prepare-engram.sh)"
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not found (build it from the engine repository)"
   [ -z "$API_KEY_FILE" ] || [ -r "$API_KEY_FILE" ] || die "API_KEY_FILE=$API_KEY_FILE is not readable"
+  case $PUBLISH_ADDR in
+    127.0.0.1) ;;
+    *) [ -n "$API_KEY_FILE" ] || die "PUBLISH_ADDR=$PUBLISH_ADDR makes the API reachable from the network: set API_KEY_FILE, or keep 127.0.0.1 and put HAProxy in front" ;;
+  esac
+}
+
+# address to reach the published port from this host
+local_addr() {
+  if [ "$PUBLISH_ADDR" = 0.0.0.0 ]; then echo 127.0.0.1; else echo "$PUBLISH_ADDR"; fi
 }
 
 # 1, 2, 4, ... below MAX_NUM_SEQS, then MAX_NUM_SEQS itself (20 -> 1,2,4,8,16,20), as in the engine's launcher
@@ -133,7 +149,7 @@ build_command() {
     args+=("--kv-transfer-config={\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_load_failure_policy\":\"recompute\",\"kv_connector_extra_config\":{\"spec_name\":\"CPUOffloadingSpec\",\"cpu_bytes_to_use\":$((RAM_TIER_GIB << 30)),\"eviction_policy\":\"lru\"}}")
     shm=$((RAM_TIER_GIB + 16))
   fi
-  RUN=(docker run -d --name "$NAME" --restart no -p "127.0.0.1:$PORT:$PORT" --ipc private "--shm-size=${shm}g"
+  RUN=(docker run -d --name "$NAME" --restart no -p "$PUBLISH_ADDR:$PORT:$PORT" --ipc private "--shm-size=${shm}g"
     --gpus "\"device=$GPUS\"" --ulimit memlock=-1:-1 --ulimit nofile=1048576:1048576)
   if [ "$HARDEN" = 1 ]; then RUN+=(--cap-drop ALL --security-opt no-new-privileges); fi
   if [ "$PIN_DEVICES" = 1 ]; then
@@ -183,9 +199,9 @@ start() {
   fi
   log "power limit of GPUs $GPUS: $(nvidia-smi -i "$GPUS" --query-gpu=power.limit --format=csv,noheader,nounits | tr '\n' ' ')"
   "${RUN[@]}" >/dev/null || { log "FAIL: docker run"; exit 1; }
-  log "started $NAME ($MODEL_DIR, $IMAGE) on GPUs $GPUS, 127.0.0.1:$PORT (harden=$HARDEN, pin_devices=$PIN_DEVICES)"
-  local t0; t0=$(date +%s)
-  until curl -sf -m 5 "http://127.0.0.1:$PORT/health" >/dev/null; do
+  log "started $NAME ($MODEL_DIR, $IMAGE) on GPUs $GPUS, $PUBLISH_ADDR:$PORT (harden=$HARDEN, pin_devices=$PIN_DEVICES)"
+  local t0 url; t0=$(date +%s); url="http://$(local_addr):$PORT/health"
+  until curl -sf -m 5 "$url" >/dev/null; do
     [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ] || { log "FAIL: container exited (docker logs $NAME)"; exit 1; }
     [ $(($(date +%s) - t0)) -gt "$START_TIMEOUT_S" ] && { log "FAIL: no /health after $START_TIMEOUT_S s"; exit 1; }
     sleep 10
@@ -193,16 +209,18 @@ start() {
   log "/health OK after $(($(date +%s) - t0)) s"
   warm   # the checkpoint load streamed ~476 GB through the page cache and pushed the tables out
   date '+%F %T' >"$STATE_DIR/$R.ready"
-  log "READY $NAME on 127.0.0.1:$PORT"
+  log "READY $NAME on $PUBLISH_ADDR:$PORT"
 }
 
 status() {
-  local r s
-  for r in ${1:-r1 r2}; do
+  local r s list=${1:-r1}
+  # r2 is listed only when asked for or when its container exists (8-GPU servers)
+  [ -z "${1:-}" ] && docker container inspect "$CONTAINER_PREFIX-r2" >/dev/null 2>&1 && list="r1 r2"
+  for r in $list; do
     replica "$r"
     s=$(docker inspect -f '{{.State.Status}}' "$NAME" 2>/dev/null | head -1)
     printf '%s GPUs %s port %s container %s health %s ready %s\n' "$r" "$GPUS" "$PORT" "${s:-none}" \
-      "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:$PORT/health")" \
+      "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://$(local_addr):$PORT/health")" \
       "$(cat "$STATE_DIR/$r.ready" 2>/dev/null || echo no)"
   done
 }
@@ -213,5 +231,5 @@ case $CMD in
   status) status "$R" ;;
   warm) warm ;;
   dry-run) replica "$R"; check_settings; build_command; printf '%q ' "${RUN[@]}"; echo ;;
-  *) sed -n 2,9p "$0"; exit 2 ;;
+  *) sed -n 2,11p "$0"; exit 2 ;;
 esac
