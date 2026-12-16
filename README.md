@@ -8,24 +8,30 @@ Optionally it serves the [OpenUncensored](https://huggingface.co/OpenUncensored/
 of the model, either as a 1.7 GB overlay on top of the official checkpoint or as a
 [full checkpoint](https://huggingface.co/darkmaniac7/DeepSeek-V4.1-Flash-1214-OpenUncensored) that is ready to serve.
 
-**Latest changes** ([CHANGELOG](CHANGELOG.md)), all 2026-12-15:
-[full-size quality benchmarks](#quality-full-benchmarks) of OU vs stock on the current production config, one replica
-(4 GPUs) each: MMLU 88.1 vs 88.5, GSM8K 97.1 vs 97.2, HumanEval 97.6 both, HarmBench refusals 0% vs 76%, long-context
-needles 9/9 at 128K, 512K and 1M (1M prefill 8.2-8.9K tokens/s). Serving changes, now defaults:
-[PG1 prefill profile](#faster-prefill-pg1): cold prefill 10.3K tokens/s at 100K and 9.3K at 512K (+15% / +13.5%);
-[m16 router fix](#router-fix-for-9-16-rows-m16): exact, -0.16 to -0.27 ms per step at 9-16 rows per step;
-[F4 drafter upgrade](#drafter-upgrade-f4): +6.4% single-stream decode, +16-20% on edits, rewrites and data transforms.
+**Latest changes** ([CHANGELOG](CHANGELOG.md)):
+- **2026-12-16 ([`v3` decode stack, `S4b` drafter overlay, and hybrid Engram prefill](#v3-decode-stack-s4b-drafter-and-hybrid-engram-prefill), now the defaults):**
+  `decode.py` 1x512 reaches **602.8 tok/s** with the optional `S4b` drafter overlay (`SPEC_PROFILE=v3`, +10.1% vs
+  `F4 + m16 + PG1`; **596.6 tok/s** on `v3-stock` with zero drafter overlay), structured output **869.1 tok/s** (+31.0%),
+  prose **335.0 tok/s** (1u) / **1,026 tok/s** (8u aggregate), and cold prefill **10,404 tok/s** at 512K (+11.7%) and
+  **8,815 tok/s** at 1M (+11.1%, -10.2 s TTFT, 3/3 needles, 0 OOM) at **79.11 GiB** peak VRAM (-160 MiB lower), with
+  64-prompt KL vs stock unchanged (`0.01711`, top-1 `0.9743`).
+- **2026-12-15 ([full-size quality benchmarks](#quality-full-benchmarks)):** OU vs stock on full test sets, one replica
+  (4 GPUs) each: MMLU 88.1% vs 88.5%, GSM8K 97.1% vs 97.2%, HumanEval 97.6% both, HarmBench refusals 0.0% vs 76.2%,
+  long-context needles 9/9 at 128K, 512K and 1M.
 
-This repository contains no engine code apart from small diffs against seven engine files (F4, m16, PG1). The engine is
+This repository ships only diffs against the `d79c4c9` engine files and clean C++/CUDA source files for three native
+extensions (compiled from source inside a CPU-only container of your engine image; no prebuilt binaries). The engine is
 [domrockt/dsv41-sm80-hostkv](https://github.com/domrockt/dsv41-sm80-hostkv) at commit `d79c4c9`, built unmodified from its
-Dockerfile on the pinned base image of [canoziia/vllm-sm80](https://github.com/canoziia/vllm-sm80). What this repository adds:
+Dockerfile on the pinned base image of [canoziia/vllm-sm80](https://github.com/canoziia/vllm-sm80), with hybrid Engram
+CPU prefill and stability patches adapted from [HalfVulpes/Deepinfer-SM80](https://github.com/HalfVulpes/Deepinfer-SM80)
+(Apache-2.0). What this repository adds:
 
 | File | What it is |
 |---|---|
 | [`serve.sh`](serve.sh), [`serve.env.example`](serve.env.example) | launcher: hardened `docker run`, Engram warm-up, health wait; one replica by default, a second one for 8 GPUs |
 | [`haproxy.cfg`](haproxy.cfg) | optional front door: client allow-list, admin route blocked; "balance first" over two replicas on 8 GPUs |
-| [`build_ou_view.py`](build_ou_view.py), [`ou-index-delta.json`](ou-index-delta.json) | builds the OpenUncensored model view; can also recompute the overlay from public inputs |
-| [`build_engine_patches.sh`](build_engine_patches.sh), [`f4/`](f4), [`m16/`](m16), [`pg1/`](pg1) | the serving changes F4, m16 and PG1: diffs against engine files with their MANIFESTs, and the script that builds the patched files from your engine image |
+| [`build_ou_view.py`](build_ou_view.py), [`ou-index-delta.json`](ou-index-delta.json), [`s4b-index-delta.json`](s4b-index-delta.json) | builds zero-copy symlink model views for the OpenUncensored overlay, the `S4b` drafter overlay, or both; can also recompute the OU overlay from public inputs |
+| [`build_engine_patches.sh`](build_engine_patches.sh), [`v3/`](v3), [`cherry/`](cherry), [`f4/`](f4), [`m16/`](m16), [`pg1/`](pg1) | standalone engine patch sets with MANIFESTs and native CUDA/C++ sources, plus the script that verifies, patches, and compiles them from your engine image |
 | [`systemd/dsv41-replica@.service`](systemd/dsv41-replica@.service) | example unit, one instance per replica |
 | [`bench/`](bench/README.md) | how the numbers below were measured |
 | [`CHANGELOG.md`](CHANGELOG.md) | dated list of serving changes |
@@ -42,13 +48,36 @@ Dockerfile on the pinned base image of [canoziia/vllm-sm80](https://github.com/c
 ## Results: one replica (4 GPUs)
 
 These are exactly what a single quad gets. The test server held 8 GPUs; every number below comes from one replica on four
-of them, all under one CPU socket, measured on 2026-12-15 at a 300 W power limit per GPU.
+of them, all under one CPU socket, measured at a 300 W power limit per GPU.
 
 | | |
 |---|---|
 | GPUs | 4x NVIDIA A100 80GB PCIe per replica, 300 W, PCIe 4.0 x16, attached to the CPU's PCIe root complex (no PCIe switch) |
 | Host | two AMD EPYC 7302 (Rome) sockets, 377 GB RAM, PCIe 4.0 NVMe SSD |
 | Clocks | **overclocked**: HBM at about 1.94-2.1 GHz depending on the card (stock 1.512 GHz) and a +200 MHz core clock offset (maximum SM clock 1,605 MHz instead of 1,410 MHz). Expect stock cards to be a few percent slower; that is an estimate, not measured on this model |
+
+### Current default: `v3` + hybrid Engram prefill (2026-12-16)
+
+Comparing the previous release (`F4 + m16 + PG1`) against **`v3-stock`** (zero drafter overlay) and **`v3`** (`S4b`
+unified `K=5..9` drafter overlay), measured on the same 4x A100 80GB PCIe quad with OpenUncensored weights:
+
+| Workload (4x A100 80GB PCIe, Pure TP=4) | Previous (`F4 + m16 + PG1`) | **`v3-stock` (Zero Drafter Overlay)** | **`v3` (`S4b` Unified `K=5..9`)** | Gain vs Previous |
+|---|---:|---:|---:|---:|
+| **`decode.py` 1x512 (Python, 1u)** | `547.4 tok/s` | `596.6 tok/s` | **`602.8 tok/s`** (`599.9` w/ prefill pack) | **`+10.1%`** |
+| **4-code mean (`py/go/rs/ts`, 1u)** | `470.9 tok/s` | `495.5 tok/s` | **`501.3 tok/s`** | **`+6.5%`** |
+| **Forced `k=7` (`decode.py`, 1u)** | `541.7 tok/s` (`5.62` tok/step) | `552.7 tok/s` | **`605.9 tok/s`** (`6.16` tok/step, `-206 us/step`) | **`+11.9%`** |
+| **Structured (`1u`)** | `663.2 tok/s` | `686.8 tok/s` | **`869.1 tok/s`** | **`+31.0%`** |
+| **Prose (`1u`)** | `312.5 tok/s` | `335.8 tok/s` | **`335.0 tok/s`** | **`+7.2%`** |
+| **Code (`1u` multi-lang / JSON / Edit / JSON-TF)** | `428 / 553 / 692 / 727` | `431 / 562 / 699 / 735` | **`432 / 595 / 731 / 817`** | **`+0.9% .. +12.4%`** |
+| **Prose (`8u` aggregate)** | `965 tok/s` | `1,018 tok/s` | **`1,026 tok/s`** | **`+6.3%`** |
+| **Cold Prefill `64K` (3/3 needle)** | `10,398 tok/s` | `11,275 tok/s` | **`11,275 tok/s`** | **`+8.4%`** |
+| **Cold Prefill `100K`** | `10,282 / 10,410 tok/s` | `11,168 / 11,387 tok/s` | **`11,168 / 11,387 tok/s`** | **`+8.6% .. +9.4%`** |
+| **Cold Prefill `512K` (3/3 needle)** | `9,317 tok/s` | `10,404 tok/s` | **`10,404 tok/s`** | **`+11.7%`** |
+| **Cold Prefill `1M` (3/3 needle, 0 OOM)** | `7,938 tok/s` | `8,815 tok/s` | **`8,815 tok/s`** (`-10.2 s` TTFT) | **`+11.1%`** |
+| **Peak VRAM (incl. 1M prefill + 20u decode)** | `79.26 GiB` | `79.09 GiB` | **`79.11 GiB`** | **`-160 MiB` lower** |
+| **64-prompt KL vs Stock (`kl_all` / `top1`)** | `0.01708 / 0.9729` | `0.01710 / 0.9743` | **`0.01711 / 0.9743`** | **Unchanged** |
+
+### Earlier baselines (2026-12-15: K5, F4, m16, PG1)
 
 "Stock" is the official checkpoint, "OU" the OpenUncensored overlay; both on the same engine and settings. Methods are in
 [bench/README.md](bench/README.md).
@@ -158,6 +187,46 @@ at 5% to 95% depth; every prompt is new, so nothing comes from the prefix cache.
   detector).
 - An earlier check at release used reduced subsets (570 MMLU questions, 80-item subsets of the other sets). Those are too
   small to resolve differences of this size; these full-size results replace them.
+
+## v3 decode stack, S4b drafter, and hybrid Engram prefill
+
+*Added 2026-12-16; the defaults since then (`SPEC_PROFILE=v3`, `CHERRY_PROFILE=auto`). Use `SPEC_PROFILE=v3-stock`
+when serving without the `S4b` drafter overlay, or `SPEC_PROFILE=f4` for a 1-flag rollback to the prior release.*
+
+1. **Bit-exact SM80 decode kernel pack (`v3/native/kopt_kernels.cu`, `v3/native/densew4_v5.cu` -> `_dsv41_kopt.so`, `_dsv41_densew4.so`):**
+   - L2-streaming CUDA `markov_gemv_blockmax` for `B=1`, 1-launch 3-layer DSpark context KV RMSNorm/RoPE/MXFP8 insert,
+     and fused Triton SWA decode metadata.
+   - Lock-free `S=1` TP4 `M=17..64` `ksplit_nobarrier` decode-only GEMM configs plus thin decode gather thresholds
+     (`VLLM_DSV41_AMPERE_COLUMN_GATHER_MAX_ROW_BYTES=4096`, `VLLM_DSV41_AMPERE_AG_MAX_ROWS=16`) moving 2,048 B Indexer
+     TopK and 3,072 B Engram head gathers off NCCL Ring while keeping 12.8 KB Engram WKV on `pg1` NCCL.
+   - Bit-exact GPU-dynamic MoE W2 tile selection (`w2_dyn2_fsum`: `CR=6 TW=1` on low-`nblk` steps, `CR=4 TW=2`
+     otherwise; zero extra VRAM) combined with the `m16` 9-16 row router fix in one unified `dsv4_mxfp4_decode.py`.
+2. **Sign-magnitude INT8 group-128 shared `lm_head` (`VLLM_DSV41_LMHEAD_INT8=both`, `FREE_BF16=1`, `MAX_M=4096`):**
+   - Cuts both `draft_lm_head` and `target_lm_head` from ~180 us to ~87 us (~-184 us/step), frees the BF16 head before KV
+     reservation (net -160 MiB lower peak VRAM across 1M prefill), and preserves output distribution fidelity (+0.00003
+     KL vs stock, top-1 `0.9743`).
+3. **Zero-sync confidence-gated verification and dynamic `K=7/9` draft block:**
+   - Device-side `is_padding` masking driven directly by the DSpark `confidence_head` trims low-probability tail verify
+     rows at `B=1` without breaking CUDA graphs or adding host syncs.
+   - Per-request dynamic `K=7/9` draft block captures `L=9` graphs only for `n <= 2` (+32 MiB VRAM, zero OOM) to speed
+     up structured, JSON, and edit workloads without slowing multi-user runs.
+4. **Optional `S4b` unified `K=5..9` DSpark drafter overlay (`overlay-s4b-drafter.safetensors`, 7.85 GB, MIT):**
+   - Adapts all 384 MXFP4 routed experts and dense parameters across `mtp.0..2` (2,386 tensors) over `K=5..9` with joint
+     9-position `confidence_head` calibration (`Delta_d = 0.000 ms`, `Delta_VRAM = 0.00 GiB`, zero engine changes).
+   - Hosted in [DeepSeek-V4.1-Flash-1214-OpenUncensored-Overlay](https://huggingface.co/darkmaniac7/DeepSeek-V4.1-Flash-1214-OpenUncensored-Overlay)
+     with `s4b-index-delta.json`. Assemble with `build_ou_view.py view --drafter-overlay` on top of the official
+     checkpoint, the full OpenUncensored checkpoint, or alongside `overlay-ou.safetensors`.
+   - Prefer zero drafter overlay? Set `SPEC_PROFILE=v3-stock` for `596.6 tok/s` Python and `8.8K` 1M prefill directly on
+     stock checkpoint weights.
+5. **Hybrid Engram eager-prefill and stability pack (`cherry/`, Apache-2.0, derived from [HalfVulpes/Deepinfer-SM80](https://github.com/HalfVulpes/Deepinfer-SM80) at `7faec340`):**
+   - Hybrid AVX2/OpenMP `_dsv41_engram_cpu.so` eager-prefill gather (`T >= 256`, non-capturing) running directly over
+     existing `/engram-shm` mmaps (zero extra host RAM; CUDA-graph decode stays untouched on `cudaLaunchHostFunc`),
+     paired with `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64` and `--long-prefill-token-threshold=1536 --long-prefill-token-threshold-adaptive`.
+   - Includes the KV-abort FIFO race guard (`OffloadingConnector`), `moe_prefill` workspace LRU and T=0/int64 bounds
+     guards, Engram VL sentinel bounds guard, DeepSeek-V4.1 streaming tool-call parser recovery, and strict HTTP 400
+     validation for malformed `thinking` / tool payloads.
+   - **Operational note:** send one ~64K-token warmup prefill after startup so worker page-table entries on the
+     `/engram-shm` mmaps are populated before live long-context traffic.
 
 ## Drafter upgrade (F4)
 
@@ -333,17 +402,18 @@ The Dockerfile pins the base image `ghcr.io/canoziia/vllm-sm80@sha256:048c1bfe5d
 checks every patched file against its expected checksum and runs the engine's CPU self-tests; the build fails if any of that
 fails.
 
-Then build the patched engine files of the three serving changes once ([F4](#drafter-upgrade-f4),
-[m16](#router-fix-for-9-16-rows-m16), [PG1](#faster-prefill-pg1); from the recipe's directory). The script copies the
-originals out of the image (the container is never started), checks their sha256, applies the diffs and writes
-`f4/out/`, `m16/out/` and `pg1/out/`, which `serve.sh` mounts read-only:
+Then build the patched engine files and compile the three native extensions from source once ([`v3`](#v3-decode-stack-s4b-drafter-and-hybrid-engram-prefill),
+`cherry`, [F4](#drafter-upgrade-f4), [m16](#router-fix-for-9-16-rows-m16), [PG1](#faster-prefill-pg1); from the recipe's
+directory). The script copies the originals out of the image, verifies every sha256, applies the diffs, and compiles
+`_dsv41_kopt.so`, `_dsv41_densew4.so`, and `_dsv41_engram_cpu.so` inside a CPU-only `--network none` throwaway container
+into `v3/out/`, `cherry/out/`, `f4/out/`, `m16/out/`, and `pg1/out/`, which `serve.sh` mounts read-only:
 
 ```bash
 ./build_engine_patches.sh --image dsv41-sm80-hostkv:d79c4c9
 ```
 
-Skip this and set `SPEC_PROFILE=k5 ROUTER_PROFILE=stock PREFILL_PROFILE=stock` in `serve.env` to run the engine exactly as
-shipped.
+Skip this and set `SPEC_PROFILE=k5 ROUTER_PROFILE=stock PREFILL_PROFILE=stock CHERRY_PROFILE=off` in `serve.env` to run
+the engine exactly as shipped.
 
 **3. Write the Engram tables once** with the engine's script, with four shards (one per GPU of the replica):
 
@@ -357,8 +427,9 @@ scripts/prepare-engram.sh
 The edit does not touch the Engram tables, so tables written from the official checkpoint and from the OpenUncensored one
 are the same.
 
-**4. Optional: build the OpenUncensored view** from the overlay (see [below](#openuncensored-option)). Skip this for stock
-weights or the full OpenUncensored checkpoint.
+**4. Optional: build a model view** with `build_ou_view.py` for the OpenUncensored overlay, the `S4b` drafter overlay
+(recommended for `SPEC_PROFILE=v3`), or both (see [below](#openuncensored-option)). Skip this to serve stock weights or
+the full OpenUncensored checkpoint directly with `SPEC_PROFILE=v3-stock`.
 
 **5. Configure and start the replica.**
 
@@ -450,18 +521,36 @@ sha256 `a2f35ca387ae447e47719f419902eebe4445638a1e70a80e0ecc8dc94bac7dc0`.
 index, no overlay and no script. Tensor for tensor it equals the view below. Use it if you do not have the official
 checkpoint yet; use the overlay if you do, or if you want to switch between stock and OU without a second copy on disk.
 
-`build_ou_view.py view` makes a model directory from the overlay: symlinks to every file of the official checkpoint, the
-overlay, and a `model.safetensors.index.json` in which those 124 names point to the overlay.
+`build_ou_view.py view` builds a zero-copy symlink model directory combining the base checkpoint with `overlay-ou.safetensors`
+(124 tensors), the optional `S4b` unified `K=5..9` DSpark drafter overlay `overlay-s4b-drafter.safetensors` (7.85 GB,
+2,386 `mtp.0..2` tensors, sha256 `51be6a5fcad3c69b7c0baeecb834de922b7bdd1d2b4a1fd69859ca324e608bbd`), or both:
 
 ```bash
-huggingface-cli download darkmaniac7/DeepSeek-V4.1-Flash-1214-OpenUncensored-Overlay overlay-ou.safetensors --local-dir /srv/models/ou-overlay
+# Download the overlay repo (overlay-ou.safetensors + overlay-s4b-drafter.safetensors + delta JSONs)
+huggingface-cli download darkmaniac7/DeepSeek-V4.1-Flash-1214-OpenUncensored-Overlay --local-dir /srv/models/ou-overlay
+
+# Option A: Official checkpoint + OU + S4b drafter (for default SPEC_PROFILE=v3)
 python3 build_ou_view.py view --base /srv/models/DeepSeek-V4.1-Flash-1214 \
-  --overlay /srv/models/ou-overlay/overlay-ou.safetensors --out /srv/models/DeepSeek-V4.1-Flash-1214-OU
-# serve.env: MODEL_DIR=/srv/models/DeepSeek-V4.1-Flash-1214-OU
+  --overlay /srv/models/ou-overlay/overlay-ou.safetensors \
+  --drafter-overlay /srv/models/ou-overlay/overlay-s4b-drafter.safetensors \
+  --out /srv/models/DeepSeek-V4.1-Flash-1214-OU-S4b
+# serve.env: MODEL_DIR=/srv/models/DeepSeek-V4.1-Flash-1214-OU-S4b, SPEC_PROFILE=v3
+
+# Option B: Official checkpoint + OU only (zero drafter overlay, for SPEC_PROFILE=v3-stock)
+python3 build_ou_view.py view --base /srv/models/DeepSeek-V4.1-Flash-1214 \
+  --overlay /srv/models/ou-overlay/overlay-ou.safetensors \
+  --out /srv/models/DeepSeek-V4.1-Flash-1214-OU
+# serve.env: MODEL_DIR=/srv/models/DeepSeek-V4.1-Flash-1214-OU, SPEC_PROFILE=v3-stock
+
+# Option C: Official checkpoint (or full OpenUncensored checkpoint) + S4b drafter only
+python3 build_ou_view.py view --base /srv/models/DeepSeek-V4.1-Flash-1214 \
+  --drafter-overlay /srv/models/ou-overlay/overlay-s4b-drafter.safetensors \
+  --out /srv/models/DeepSeek-V4.1-Flash-1214-S4b
+# serve.env: MODEL_DIR=/srv/models/DeepSeek-V4.1-Flash-1214-S4b, SPEC_PROFILE=v3
 ```
 
-It checks the overlay's sha256 and tensor list, and the 124 source tensors of your checkpoint against
-[`ou-index-delta.json`](ou-index-delta.json) (it reads about 1.7 GB for that; `--skip-source-check` skips it). The links are
+The script checks every overlay's sha256, tensor list, and source tensors against [`ou-index-delta.json`](ou-index-delta.json)
+and [`s4b-index-delta.json`](s4b-index-delta.json) (`--skip-source-check` skips reading the source shards). The links are
 absolute; `serve.sh` mounts their target directories read-only at the same paths in the container.
 
 **Rebuilding the overlay yourself.** You do not have to trust our file: `build_ou_view.py overlay` recomputes it from the
@@ -543,10 +632,10 @@ turn went to the other replica: check that HAProxy uses `balance first` with `ma
 **The OU view loads, but the model behaves like stock.** The overlay must be listed in the view's index and must sort
 after the shards; rebuild the view with `build_ou_view.py` and do not enable multi-threaded or shuffled weight loading.
 
-**`the f4 / m16 / pg1 profile needs its engine files`, or `build_engine_patches.sh` reports a sha256 mismatch.** Build the
-files with `./build_engine_patches.sh --image <your engine image>`. A mismatch on the originals means the image is not the
-one built from commit `d79c4c9`; the diffs fit only that version. Until then, `SPEC_PROFILE=k5`, `ROUTER_PROFILE=stock`
-and `PREFILL_PROFILE=stock` run without them.
+**`the v3 / cherry / f4 / m16 / pg1 profile needs its engine files`, or `build_engine_patches.sh` reports a sha256 mismatch.**
+Build the patched files and native extensions with `./build_engine_patches.sh --image <your engine image>`. A mismatch on
+the originals means the image is not the one built from commit `d79c4c9`; the diffs fit only that version. Until then,
+`SPEC_PROFILE=k5`, `ROUTER_PROFILE=stock`, `PREFILL_PROFILE=stock`, and `CHERRY_PROFILE=off` run without them.
 
 **The engine hangs at start-up with NCCL kernels spinning.** Remove `NCCL_P2P_USE_CUDA_MEMCPY=1` if you set it (see
 [PG1](#faster-prefill-pg1)). If it hangs with `PREFILL_PROFILE=pg1` on your topology, try `x1`, then `stock`.
@@ -567,5 +656,8 @@ private paths and prompts first.
 This recipe is licensed under the Apache License 2.0 ([LICENSE](LICENSE)); see [NOTICE](NOTICE) for the projects it builds on:
 [domrockt/dsv41-sm80-hostkv](https://github.com/domrockt/dsv41-sm80-hostkv) (the engine and its scripts),
 [canoziia/vllm-sm80](https://github.com/canoziia/vllm-sm80) (the SM80 integration of DeepSeek-V4.1-Flash and the base image),
-[vLLM](https://github.com/vllm-project/vllm), DeepSeek (the model, MIT) and OpenUncensored (the edit, MIT). Model weights
-are not part of this repository. This project is not affiliated with DeepSeek, NVIDIA, the vLLM project or OpenUncensored.
+[HalfVulpes/Deepinfer-SM80](https://github.com/HalfVulpes/Deepinfer-SM80) (commit `7faec340`, Apache-2.0, hybrid Engram
+CPU prefill kernel and stability fixes in `cherry/`),
+[vLLM](https://github.com/vllm-project/vllm), DeepSeek (the model, MIT), and OpenUncensored (the edit, MIT). Model weights
+and overlays are not part of this repository. This project is not affiliated with DeepSeek, NVIDIA, the vLLM project,
+HalfVulpes, or OpenUncensored.

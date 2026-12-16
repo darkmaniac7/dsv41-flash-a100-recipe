@@ -1,0 +1,146 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/worker/gpu/model_runner.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Wires dynamic draft block metadata, confidence-gated verify masking, and shared INT8 lm_head lifecycle.
+sha256 of the original file:     0e027657e81b90ad7d0fca90222a7881d110865184424a802dabc1e96b0d9d13
+sha256 of the file after patch:  f5e09c5058478a416c770a1377fd6bfa8a4def1e8a087d2f9ee939c71be1e10d
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1306,6 +1306,9 @@
+         req_idx = self.req_states.remove_request(req_id)
+         if req_idx is None:
+             return False
++        _cg = getattr(self.speculator, "_conf_gate", None) if self.speculator is not None else None
++        if _cg is not None:
++            _cg.on_remove_request(req_id, req_idx)
+         _uni1_hooks()[2](req_idx)
+         if self.pooling_runner is not None:
+             self.pooling_runner.remove_request(req_idx)
+@@ -1371,6 +1374,9 @@
+                 self.adaptive_verification.add_request(req_index)
+             if self.speculator is not None:
+                 self.speculator.add_request(req_index, new_req_data)
++                _cg = getattr(self.speculator, "_conf_gate", None)
++                if _cg is not None:
++                    _cg.on_add_request(req_index, new_req_data)
+ 
+             if self.pooling_runner is not None:
+                 assert new_req_data.pooling_params is not None
+@@ -1738,6 +1744,53 @@
+                 else None
+             ),
+         )
++        _cg = getattr(self.speculator, "_conf_gate", None) if self.speculator is not None else None
++        if _cg is not None and _cg.mode == "mask":
++            from vllm.v1.worker.gpu.spec_decode import rejection_sampler as _rs_mod
++
++            _cg.mask_active = False
++            _rs_mod.set_active_conf_mask_gate(None)
++            if (
++                input_batch.num_draft_tokens > 0
++                and not input_batch.has_prefill
++                and input_batch.num_reqs <= _cg.max_reqs
++                and input_batch.num_tokens % input_batch.num_reqs == 0
++                and input_batch.num_draft_tokens_per_req is not None
++                and not input_batch.has_structured_output_reqs
++                and self.sampler is not None
++                and not any(int(idx) in _cg.manual_spec_k_reqs for idx in input_batch.idx_mapping_np)
++            ):
++                k_sched = input_batch.num_tokens // input_batch.num_reqs - 1
++                if (
++                    1 <= k_sched <= _cg.max_k
++                    and bool((input_batch.num_draft_tokens_per_req[: input_batch.num_reqs] == k_sched).all())
++                    and input_batch.expanded_local_pos.shape[0] == input_batch.num_tokens
++                ):
++                    if input_batch.num_reqs == 1:
++                        _r0 = int(input_batch.idx_mapping_np[0])
++                        dead = input_batch.expanded_local_pos > _cg.live_req[_r0, k_sched]
++                        input_batch.is_padding[: input_batch.num_tokens].copy_(dead)
++                        if _cg.online_cal:
++                            _cg.last_kver[_r0].copy_(_cg.live_req[_r0, k_sched])
++                    else:
++                        dead = input_batch.expanded_local_pos > _cg.live_req[
++                            input_batch.expanded_idx_mapping, k_sched
++                        ]
++                        input_batch.is_padding.scatter_(0, input_batch.logits_indices.long(), dead)
++                        if _cg.online_cal:
++                            _cg.last_kver[input_batch.idx_mapping] = _cg.live_req[
++                                input_batch.idx_mapping, k_sched
++                            ]
++                    _cg.mask_active = True
++                    _cg.mask_k_sched = k_sched
++                    _rs_mod.set_active_conf_mask_gate(_cg)
++                    _cg.steps_gated += 1
++                    if _cg.tp_rank == 0 and _cg.steps_gated % 1000 == 0:
++                        logger.info(
++                            "DSV41 conf mask gate: %d steps active (last k_sched=%d)",
++                            _cg.steps_gated,
++                            k_sched,
++                        )
+         if self.pcp_manager is not None:
+             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+         return input_batch
+@@ -2143,6 +2196,27 @@
+         # uni: a step with a request outside the resident region takes a graph
+         # of the second set (keyed num_active_loras=-1), else no graph.
+         _uni_variant = (not is_profile) and bool(_uni1_hooks()[3]())
++        _cg = getattr(self.speculator, "_conf_gate", None) if self.speculator is not None else None
++        if _cg is not None and _cg.mode == "subwidth" and not dummy_run and not is_profile:
++            _k_ver = _cg.maybe_select_subwidth(
++                batch_req_state,
++                scheduler_output,
++                self.cudagraph_manager,
++                effective_loras=(-1 if _uni_variant else num_active_loras),
++            )
++            if _k_ver is not None and batch_req_state is not None:
++                _k_sched = int(batch_req_state.num_draft_tokens_np[0])
++                if _k_ver < _k_sched:
++                    _new_nt = 1 + _k_ver
++                    batch_req_state = batch_req_state._replace(
++                        num_tokens=_new_nt,
++                        num_scheduled_tokens=np.array([_new_nt], dtype=np.int32),
++                        num_draft_tokens_np=np.array([_k_ver], dtype=np.int32),
++                    )
++                    num_toks = _new_nt
++                    max_query_len = _new_nt
++                    uniform_tok_count = _new_nt
++                _cg.record_step_kver(int(batch_req_state.idx_mapping_np[0]), _k_ver)
+         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
+             self.cudagraph_manager,
+             num_reqs,
+@@ -2545,6 +2619,12 @@
+         sampler_output, num_sampled, num_rejected = self.sample(
+             hidden_states, input_batch, grammar_output
+         )
++        _cg_post_s = getattr(self.speculator, "_conf_gate", None) if self.speculator is not None else None
++        if _cg_post_s is not None and _cg_post_s.mask_active:
++            from vllm.v1.worker.gpu.spec_decode import rejection_sampler as _rs_mod
++
++            _cg_post_s.mask_active = False
++            _rs_mod.set_active_conf_mask_gate(None)
+ 
+         if self.pp_handler is not None:
+             # Broadcast to non-last PP ranks (handles spec decode multi-token).
+@@ -2675,6 +2755,15 @@
+                 self.adaptive_verification.record_confidences(
+                     self.speculator.draft_token_confidence_probs, input_batch
+                 )
++            _cg_prop = getattr(self.speculator, "_conf_gate", None)
++            if _cg_prop is not None:
++                _cg_prop.after_propose(
++                    input_batch,
++                    self.speculator.draft_token_confidence_probs,
++                    num_spec_tokens,
++                    self.main_stream,
++                    int(getattr(self.speculator, "_last_active_draft_k", self.num_speculative_steps)),
++                )
+ 
+         if self.num_speculative_steps > 0:
+             # Spec-decode and diffusion LLMs both use draft tokens but the latter does

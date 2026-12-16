@@ -1,0 +1,580 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Implements zero-sync confidence-gated verification masking and dynamic K=7/9 draft block execution.
+sha256 of the original file:     7125d5e65e1585aae3b559f16a4dc492b15ba01c43448acff3d4ed05b615d810
+sha256 of the file after patch:  adfe568c5ad15863cc13e34fe2801dc421dbd4904df7b5dc5f0cfe7213cf4fc7
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+@@ -78,6 +78,15 @@
+             torch.arange(self.max_num_reqs, dtype=torch.int64, device=device)
+             * self.num_query_per_req
+         )
++        self._anchor_idx_by_q: dict[int, torch.Tensor] = {
++            self.num_query_per_req: self._anchor_idx
++        }
++        if getattr(self, "_dyn_draft_block", False):
++            self._anchor_idx_by_q[self._dyn_base_k] = (
++                torch.arange(self.max_num_reqs, dtype=torch.int64, device=device)
++                * self._dyn_base_k
++            )
++        self._conf_gate: _ConfVerifyGate | None = None
+ 
+         # Reduced-vocab probabilistic drafting only; set in load_draft_model.
+         self._d2t_scatter_index: torch.Tensor | None = None
+@@ -204,8 +213,25 @@
+             self._fused_markov = build_fused_markov_sampler(
+                 model, self.max_num_reqs, self.num_speculative_steps, self.device
+             )
++        _cg_mode = _parse_conf_gate_mode()
++        if (
++            _cg_mode != "off"
++            and not self.use_confidence_head
++            and getattr(model.model, "confidence_head", None) is not None
++        ):
++            self._conf_gate = _ConfVerifyGate(self, _cg_mode)
+         return model
+ 
++    def observe_verification(
++        self,
++        idx_mapping: torch.Tensor,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++    ) -> None:
++        super().observe_verification(idx_mapping, num_sampled, num_rejected)
++        if self._conf_gate is not None:
++            self._conf_gate.observe(idx_mapping, num_sampled, num_rejected)
++
+     def _validate_local_argmax_reduction(self) -> None:
+         if not self.use_local_argmax_reduction:
+             return
+@@ -302,7 +328,12 @@
+             return self.model.markov_step(prev, draft_hidden, state)
+         return self.model.markov_embed(prev), None
+ 
+-    def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
++    def _sample_sequential(
++        self,
++        num_reqs: int,
++        head_hidden: torch.Tensor,
++        n_spec_override: int | None = None,
++    ) -> None:
+         if self._draft_topk is not None:
+             self._sample_sequential_topk(num_reqs, head_hidden)
+             return
+@@ -316,7 +347,11 @@
+             return
+ 
+         # Sequential Markov sampling over the backbone's output hidden states.
+-        n_spec = self.num_speculative_steps
++        n_spec = (
++            self.num_speculative_steps
++            if n_spec_override is None
++            else int(n_spec_override)
++        )
+         num_sample = num_reqs * n_spec
+         # Per-(req, position) head hidden, ordered (req, step).
+         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+@@ -328,10 +363,19 @@
+         vocab_size = base_logits.shape[-1]
+         base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
+ 
++        anchor_idx = self._anchor_idx_by_q.get(n_spec, self._anchor_idx)
+         if self._fused_markov is not None:
+-            prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+-            self._fused_markov.sample(num_reqs, base_logits, prev, self.draft_tokens)
+-            if self.use_confidence_head:
++            prev = self.input_buffers.input_ids[anchor_idx[:num_reqs]]
++            self._fused_markov.sample(
++                num_reqs, base_logits, prev, self.draft_tokens, num_steps=n_spec
++            )
++            if n_spec < self.num_speculative_steps:
++                self.draft_tokens[:num_reqs, n_spec:].fill_(-1)
++            run_gate = (
++                self._conf_gate is not None
++                and num_reqs <= self._conf_gate.max_reqs
++            )
++            if self.use_confidence_head or run_gate:
+                 previous_ids = torch.cat(
+                     (prev[:, None], self.draft_tokens[:num_reqs, : n_spec - 1]),
+                     dim=1,
+@@ -339,11 +383,15 @@
+                 markov_embeds = self.model.markov_embed(previous_ids.flatten()).view(
+                     num_reqs, n_spec, -1
+                 )
+-                conf = self._confidence(
+-                    sample_hidden, markov_embeds, (num_reqs, n_spec)
+-                )
+-                if conf is not None:
+-                    self.draft_token_confidence_probs[:num_reqs] = conf
++                conf = self.model.compute_confidence(
++                    sample_hidden, markov_embeds.flatten(0, 1)
++                ).view(num_reqs, n_spec).float()
++                self.draft_token_confidence_probs[:num_reqs, :n_spec] = conf
++                if n_spec < self.num_speculative_steps:
++                    self.draft_token_confidence_probs[:num_reqs, n_spec:].zero_()
++                if run_gate:
++                    assert self._conf_gate is not None
++                    self._conf_gate.compute_in_graph(num_reqs, n_spec, conf)
+             return
+ 
+         # Anchor (bonus) token per request = the input id at query offset 0,
+@@ -625,7 +673,11 @@
+         from vllm.forward_context import BatchDescriptor, set_forward_context
+ 
+         assert self._tail_bufs is not None and self._fused_markov is not None
+-        n_spec = self.num_speculative_steps
++        n_spec = (
++            num_tokens_padded // num_reqs
++            if getattr(self, "_dyn_draft_block", False) and num_reqs > 0
++            else self.num_speculative_steps
++        )
+         if active_k >= n_spec:
+             x, res, pm, rm, pre = (b[:num_tokens_padded] for b in self._tail_bufs)
+             ids = self.input_buffers.input_ids[:num_tokens_padded]
+@@ -660,10 +712,13 @@
+ 
+         base_logits = self.model.compute_draft_logits_shard(sample_hidden)
+         base_logits = base_logits.view(num_reqs, k_eff, base_logits.shape[-1])
+-        prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
++        anchor_idx = self._anchor_idx_by_q.get(n_spec, self._anchor_idx)
++        prev = self.input_buffers.input_ids[anchor_idx[:num_reqs]]
+         self._fused_markov.sample(
+             num_reqs, base_logits, prev, self.draft_tokens, num_steps=k_eff
+         )
++        if k_eff < self.num_speculative_steps:
++            self.draft_tokens[:num_reqs, k_eff:].fill_(-1)
+ 
+     def capture(self) -> None:
+         if not self._can_tail_split() or (
+@@ -708,10 +763,11 @@
+         )
+         with ctx_stream:
+             for nr, nt in full_pairs:
+-                for k in range(n_spec, 0, -1):
+-                    if k < n_spec:
++                pair_k = nt // nr if getattr(self, "_dyn_draft_block", False) and nr > 0 else n_spec
++                for k in range(pair_k, 0, -1):
++                    if k < pair_k:
+                         offs = (
+-                            torch.arange(nr, device=self.device, dtype=torch.int64)[:, None] * n_spec
++                            torch.arange(nr, device=self.device, dtype=torch.int64)[:, None] * pair_k
+                             + torch.arange(k, device=self.device, dtype=torch.int64)[None, :]
+                         ).reshape(-1)
+                         self._tail_k_offsets[(nr, k)] = offs
+@@ -785,10 +841,15 @@
+         if not self._tail_split_ready:
+             return
+         nr = batch_desc.num_reqs
++        pair_k = (
++            batch_desc.num_tokens // nr
++            if getattr(self, "_dyn_draft_block", False) and nr and batch_desc.num_tokens % nr == 0
++            else self.num_speculative_steps
++        )
+         k = (
+-            self.num_speculative_steps
++            pair_k
+             if num_speculative_tokens is None
+-            else max(1, min(int(num_speculative_tokens), self.num_speculative_steps))
++            else max(1, min(int(num_speculative_tokens), pair_k))
+         )
+         g = self._tail_graphs.get((nr, k))
+         if g is not None:
+@@ -830,7 +891,389 @@
+             num_tokens_across_dp,
+             cudagraph_runtime_mode,
+         )
++        active_q = (
++            num_tokens_padded // num_reqs
++            if getattr(self, "_dyn_draft_block", False)
++            and num_reqs > 0
++            and num_tokens_padded % num_reqs == 0
++            else self.num_speculative_steps
++        )
+         if self._sharded_sequential_comm is not None:
+             self._sample_sequential_sharded(num_reqs, head_hidden)
+         else:
+-            self._sample_sequential(num_reqs, head_hidden)
++            self._sample_sequential(num_reqs, head_hidden, n_spec_override=active_q)
++
++
++def _parse_conf_gate_mode() -> str:
++    raw = os.environ.get("VLLM_DSV41_CONF_VERIFY_GATE", "0").strip().lower()
++    if raw in ("1", "mask", "true", "on"):
++        return "mask"
++    if raw == "subwidth":
++        return "subwidth"
++    return "off"
++
++
++class _ConfVerifyGate:
++    """Lever 1 runtime helper for confidence-gated verification.
++
++    Supports two clean modes behind VLLM_DSV41_CONF_VERIFY_GATE:
++      - subwidth (1A): selects optimal physical subwidth k_ver in [1..draft_k]
++        at num_reqs == 1 via 4-byte pinned D2H copy with rank-0 TP consensus.
++      - mask (1B): zero-host-sync device-side input_buffers.is_padding +
++        draft_sampled=-1 tail masking for uniform decode batches (nr <= max_reqs).
++    """
++
++    # Default calibrated 1-user TP4 step costs (ms) for L=5, 7, 9 blocks on 4x A100 TP4 (m16+pg1)
++    _DEFAULT_T5 = [6.40, 7.53, 8.15, 8.51, 8.93, 9.40]
++    _DEFAULT_DELTAS = [0.40, 0.40, 0.66, 0.05, 0.26, 0.23, 0.20, 0.35, 0.32, 0.37]
++
++    def __init__(self, spec: "DSparkSpeculator", mode: str) -> None:
++        from vllm.v1.worker.gpu.async_utils import new_d2h_stream
++
++        self.mode = mode
++        self.device = spec.device
++        self.max_reqs = (
++            1
++            if mode == "subwidth"
++            else max(1, int(os.environ.get("VLLM_DSV41_CONF_MASK_MAX_REQS", "1") or 1))
++        )
++        self.max_k = int(spec.num_speculative_steps)
++        self.max_num_reqs = int(spec.max_num_reqs)
++        self.online_cal = os.environ.get("VLLM_DSV41_CONF_ONLINE_CAL", "0") == "1"
++        self.cal_decay = float(os.environ.get("VLLM_DSV41_CONF_CAL_DECAY", "0.92"))
++        self.cal_prior = float(os.environ.get("VLLM_DSV41_CONF_CAL_PRIOR", "2.0"))
++        self.mask_save_ms = float(os.environ.get("VLLM_DSV41_CONF_MASK_SAVE_MS", "0.16"))
++        self.min_k = max(1, int(os.environ.get("VLLM_DSV41_CONF_MIN_K", "1") or 1))
++        self.min_live = max(0, int(os.environ.get("VLLM_DSV41_CONF_MIN_LIVE", "0") or 0))
++        self.sync_blocking = os.environ.get("VLLM_DSV41_CONF_SYNC_BLOCKING", "0") == "1"
++
++        tp_group = get_tp_group()
++        self.tp_size = tp_group.world_size
++        self.tp_rank = tp_group.rank_in_group
++
++        # Cost tables by active block length q (e.g., 7 and 9)
++        qs = {self.max_k}
++        if getattr(spec, "_dyn_draft_block", False):
++            qs.add(int(spec._dyn_base_k))
++        self.cost_by_q: dict[int, torch.Tensor] = {}
++        self.mask_inv_cost_by_q: dict[int, torch.Tensor] = {}
++        for q in sorted(qs):
++            row = self._build_cost_row(q)
++            self.cost_by_q[q] = torch.tensor(
++                row[1 : q + 1], dtype=torch.float32, device=self.device
++            )
++            inv_mat = torch.zeros((q + 1, q + 1), dtype=torch.float32, device=self.device)
++            for k in range(1, q + 1):
++                for lv in range(self.min_live, k + 1):
++                    c_ms = max(0.5, row[k] - self.mask_save_ms * (k - lv))
++                    inv_mat[k, lv] = 1.0 / c_ms
++            self.mask_inv_cost_by_q[q] = inv_mat
++
++        # Online per-request conditional confidence calibration buffers (GPU, zero sync)
++        self.cal_obs = torch.zeros(
++            (self.max_num_reqs, self.max_k), dtype=torch.float32, device=self.device
++        )
++        self.cal_pred = torch.zeros(
++            (self.max_num_reqs, self.max_k), dtype=torch.float32, device=self.device
++        )
++        self.last_raw = torch.ones(
++            (self.max_num_reqs, self.max_k), dtype=torch.float32, device=self.device
++        )
++        self.last_has_conf = torch.zeros(
++            self.max_num_reqs, dtype=torch.bool, device=self.device
++        )
++        self.last_kver = torch.full(
++            (self.max_num_reqs,), self.max_k, dtype=torch.int32, device=self.device
++        )
++        self.active_cal = torch.ones(
++            (self.max_num_reqs, self.max_k), dtype=torch.float32, device=self.device
++        )
++        self._pos_arange = torch.arange(
++            self.max_k, dtype=torch.int32, device=self.device
++        )
++        # Device-side int32 constants 0..max_k (avoids Python int -> GPU H2D sync)
++        self._k_consts = torch.arange(
++            self.max_k + 1, dtype=torch.int32, device=self.device
++        )
++        self._ones_col = torch.ones(
++            (self.max_reqs, 1), dtype=torch.float32, device=self.device
++        )
++
++        # Subwidth (1A) pinned 4-byte D2H sync state + optional TP all-reduce scratch.
++        # Note: head_hidden, draft_tokens, markov_w1, and confidence_head are all
++        # deterministically replicated across TP ranks, so no NCCL all-reduce is needed
++        # (and under --disable-custom-all-reduce + NCCL_P2P_LEVEL=SYS, PYNCCL costs ~1.4 ms!).
++        self.use_tp_all_reduce = os.environ.get("VLLM_DSV41_CONF_TP_AR", "0") == "1"
++        self.k_gpu = torch.full((1,), float(self.max_k), dtype=torch.float32, device=self.device)
++        self._ar_k_buf = torch.zeros((1,), dtype=torch.float32, device=self.device)
++        self._ar_live_buf = torch.zeros(
++            (self.max_reqs, self.max_k + 1), dtype=torch.float32, device=self.device
++        )
++        self.k_cpu = torch.full((1,), float(self.max_k), dtype=torch.float32, pin_memory=True)
++        self.d2h_stream = new_d2h_stream(self.device)
++        self.k_event = torch.Event(blocking=self.sync_blocking, device=self.device)
++        self.pending_req_id: str | None = None
++        self.pending_draft_k: int = self.max_k
++        self._had_gated_slots: bool = False
++
++        # Mask (1B) device-side live_by_k tables
++        self.live_draft = (
++            self._k_consts[None, :].expand(self.max_num_reqs, -1).contiguous()
++        )
++        self.live_req = (
++            self._k_consts[None, :].expand(self.max_num_reqs + 1, -1).contiguous()
++        )
++        self.k_full_rows = (
++            self._k_consts[None, :].expand(self.max_num_reqs, -1).contiguous()
++        )
++        self.mask_active: bool = False
++        self.mask_k_sched: int = 0
++
++        # Requests with explicit vllm_xargs.spec_k: never override them.
++        self.manual_spec_k_reqs: set[int] = set()
++
++        # Lightweight counters for diagnostics (rank 0 logs periodically)
++        self.steps_gated: int = 0
++        self.steps_narrowed: int = 0
++        self.k_hist: list[int] = [0] * (self.max_k + 1)
++
++        logger.info(
++            "DSV41 confidence verify gate initialized: mode=%s, max_reqs=%d, max_k=%d, "
++            "online_cal=%s, mask_save_ms=%.2f, sync_blocking=%s, qs=%s",
++            self.mode,
++            self.max_reqs,
++            self.max_k,
++            self.online_cal,
++            self.mask_save_ms,
++            self.sync_blocking,
++            sorted(self.cost_by_q),
++        )
++
++    def _build_cost_row(self, q: int) -> list[float]:
++        import json
++
++        raw_csv = os.environ.get("VLLM_DSV41_CONF_COSTS_MS", "").strip()
++        if raw_csv:
++            vals = [float(x) for x in raw_csv.split(",") if x.strip()]
++            if len(vals) == q:
++                vals = [max(0.5, vals[0] - 1.1)] + vals
++            if len(vals) >= q + 1:
++                return vals[: q + 1]
++        # Default: calibrated 5-draft curve shifted by 0.07 ms per extra draft position
++        shift = 0.07 * max(0, q - 5)
++        row = [x + shift for x in self._DEFAULT_T5]
++        for idx in range(max(0, q - 5)):
++            d = self._DEFAULT_DELTAS[idx] if idx < len(self._DEFAULT_DELTAS) else 0.35
++            row.append(row[-1] + d)
++        return row[: q + 1]
++
++    def on_add_request(self, req_idx: int, new_req_data: Any = None) -> None:
++        self.cal_obs[req_idx].zero_()
++        self.cal_pred[req_idx].zero_()
++        self.last_has_conf[req_idx].fill_(False)
++        self.last_kver[req_idx].copy_(self._k_consts[self.max_k])
++        self.live_req[req_idx].copy_(self._k_consts)
++        sp = getattr(new_req_data, "sampling_params", None) if new_req_data is not None else None
++        extra = getattr(sp, "extra_args", None) if sp is not None else None
++        if isinstance(extra, dict) and extra.get("spec_k") is not None:
++            self.manual_spec_k_reqs.add(req_idx)
++        else:
++            self.manual_spec_k_reqs.discard(req_idx)
++
++    def on_remove_request(self, req_id: str, req_idx: int) -> None:
++        if self.pending_req_id == req_id:
++            self.pending_req_id = None
++        self.manual_spec_k_reqs.discard(req_idx)
++
++    def record_step_kver(self, req_idx: int, k_ver: int) -> None:
++        kv = max(0, min(int(k_ver), self.max_k))
++        self.last_kver[req_idx].copy_(self._k_consts[kv])
++
++    def observe(
++        self,
++        idx_mapping: torch.Tensor,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++    ) -> None:
++        """GPU-only online calibration update + staging active_cal before draft graph."""
++        if not self.online_cal:
++            return
++        nr = int(idx_mapping.shape[0])
++        if nr <= 0 or nr > self.max_reqs:
++            return
++        slots = idx_mapping[:nr]
++        has_c = self.last_has_conf[slots]  # [nr] bool
++        acc = (num_sampled[:nr].to(torch.int32) - 1).clamp_(min=0)  # [nr]
++        kver = self.last_kver[slots]  # [nr]
++        pos = self._pos_arange[None, :]  # [1, max_k]
++        reached = has_c[:, None] & (pos <= acc[:, None]) & (pos < kver[:, None])
++        accepted = has_c[:, None] & (pos < acc[:, None]) & (pos < kver[:, None])
++        obs = self.cal_obs[slots]
++        pred = self.cal_pred[slots]
++        obs = torch.where(has_c[:, None], obs * self.cal_decay + accepted.float(), obs)
++        pred = torch.where(
++            has_c[:, None],
++            pred * self.cal_decay + torch.where(reached, self.last_raw[slots], 0.0),
++            pred,
++        )
++        self.cal_obs[slots] = obs
++        self.cal_pred[slots] = pred
++        cal = ((obs + self.cal_prior) / (pred + self.cal_prior)).clamp_(0.40, 1.25)
++        self.active_cal[:nr].copy_(cal)
++
++    def compute_in_graph(
++        self, num_reqs: int, n_spec: int, conf: torch.Tensor
++    ) -> None:
++        """Runs inside the captured DSpark draft CUDA graph (zero host sync)."""
++        from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
++
++        if num_reqs > self.max_reqs:
++            return
++        c_cal = (
++            (conf * self.active_cal[:num_reqs, :n_spec]).clamp_(0.0, 1.0)
++            if self.online_cal
++            else conf
++        )
++        surv = torch.cumprod(c_cal, dim=1)  # [num_reqs, n_spec]
++        if self.mode == "subwidth" and num_reqs == 1:
++            exp_tok = 1.0 + torch.cumsum(surv[0], dim=0)  # [n_spec]
++            costs = self.cost_by_q.get(n_spec)
++            if costs is None:
++                costs = self.cost_by_q[self.max_k][:n_spec]
++            scores = exp_tok / costs
++            if self.min_k > 1:
++                scores = scores.clone()
++                scores[: min(self.min_k - 1, n_spec - 1)] = -1.0
++            best_k = (torch.argmax(scores) + 1).to(torch.float32).reshape(1)
++            if self.use_tp_all_reduce and self.tp_size > 1:
++                if self.tp_rank == 0:
++                    self._ar_k_buf.copy_(best_k)
++                else:
++                    self._ar_k_buf.zero_()
++                best_k = tensor_model_parallel_all_reduce(self._ar_k_buf)
++            self.k_gpu.copy_(best_k)
++        elif self.mode == "mask":
++            exp_all = torch.cat(
++                (self._ones_col[:num_reqs], 1.0 + torch.cumsum(surv, dim=1)), dim=1
++            )  # [num_reqs, n_spec + 1]
++            inv_mat = self.mask_inv_cost_by_q.get(n_spec)
++            if inv_mat is None:
++                inv_mat = self.mask_inv_cost_by_q[self.max_k][: n_spec + 1, : n_spec + 1]
++            rates = exp_all[:, None, :] * inv_mat[None, :, :]
++            live = torch.argmax(rates, dim=-1).to(torch.float32)  # [num_reqs, n_spec + 1]
++            if self.use_tp_all_reduce and self.tp_size > 1:
++                ar_slice = self._ar_live_buf[:num_reqs, : n_spec + 1]
++                if self.tp_rank == 0:
++                    ar_slice.copy_(live)
++                else:
++                    ar_slice.zero_()
++                live = tensor_model_parallel_all_reduce(ar_slice)
++            self.live_draft[:num_reqs, : n_spec + 1].copy_(live.round().to(torch.int32))
++            if n_spec < self.max_k:
++                self.live_draft[:num_reqs, n_spec + 1 :].copy_(
++                    self.k_full_rows[:num_reqs, n_spec + 1 :]
++                )
++
++    def after_propose(
++        self,
++        input_batch: Any,
++        conf_probs: torch.Tensor,
++        num_spec_tokens: int,
++        main_stream: torch.Stream,
++        active_draft_k: int,
++    ) -> None:
++        from vllm.v1.worker.gpu.async_utils import stream as stream_ctx
++
++        nr = int(input_batch.num_reqs)
++        if nr <= 0:
++            self.pending_req_id = None
++            return
++        if nr > self.max_reqs or num_spec_tokens <= 0:
++            self.pending_req_id = None
++            if self._had_gated_slots:
++                self.last_has_conf.fill_(False)
++                if self.mode == "mask":
++                    self.live_req[: self.max_num_reqs].copy_(self.k_full_rows)
++                self._had_gated_slots = False
++            return
++
++        if self.online_cal:
++            slots = input_batch.idx_mapping[:nr]
++            self.last_raw[slots] = conf_probs[:nr]
++            self.last_has_conf[slots] = True
++        self._had_gated_slots = True
++
++        if self.mode == "subwidth":
++            if (
++                nr == 1
++                and int(input_batch.idx_mapping_np[0]) not in self.manual_spec_k_reqs
++            ):
++                self.d2h_stream.wait_stream(main_stream)
++                with stream_ctx(self.d2h_stream, main_stream):
++                    self.k_cpu.copy_(self.k_gpu, non_blocking=True)
++                    self.k_event.record(self.d2h_stream)
++                self.pending_req_id = input_batch.req_ids[0]
++                self.pending_draft_k = active_draft_k
++            else:
++                self.pending_req_id = None
++        elif self.mode == "mask":
++            if nr == 1:
++                self.live_req[int(input_batch.idx_mapping_np[0])].copy_(self.live_draft[0])
++            else:
++                self.live_req[input_batch.idx_mapping[:nr]] = self.live_draft[:nr]
++
++    def maybe_select_subwidth(
++        self,
++        batch_req_state: Any,
++        scheduler_output: Any,
++        cudagraph_manager: Any,
++        effective_loras: int,
++    ) -> int | None:
++        if self.mode != "subwidth":
++            return None
++        if (
++            batch_req_state is None
++            or len(batch_req_state.req_ids) != 1
++            or not batch_req_state.decode_graph_eligible
++            or batch_req_state.has_prefill
++            or batch_req_state.num_draft_tokens_np is None
++            or scheduler_output.has_structured_output_requests
++        ):
++            self.pending_req_id = None
++            return None
++        req_id = batch_req_state.req_ids[0]
++        req_idx = int(batch_req_state.idx_mapping_np[0])
++        k_sched = int(batch_req_state.num_draft_tokens_np[0])
++        if (
++            k_sched <= 0
++            or req_id != self.pending_req_id
++            or req_idx in self.manual_spec_k_reqs
++        ):
++            self.pending_req_id = None
++            return None
++
++        self.k_event.synchronize()
++        self.pending_req_id = None
++        k_ver = int(round(float(self.k_cpu[0])))
++        k_ver = max(self.min_k, min(k_ver, k_sched, self.pending_draft_k))
++        # Only pick a width that has an exact captured FULL decode CUDA graph.
++        if cudagraph_manager is not None and getattr(cudagraph_manager, "_graphs_captured", False):
++            decode_descs = getattr(cudagraph_manager, "_decode_descs", {})
++            while k_ver < k_sched:
++                descs = decode_descs.get((1 + k_ver, effective_loras, 1))
++                if descs and len(descs) > 1:
++                    break
++                k_ver += 1
++        self.steps_gated += 1
++        if k_ver < k_sched:
++            self.steps_narrowed += 1
++        if 0 <= k_ver < len(self.k_hist):
++            self.k_hist[k_ver] += 1
++        if self.tp_rank == 0 and self.steps_gated % 1000 == 0:
++            logger.info(
++                "DSV41 conf subwidth gate: %d steps (%d narrowed), k_hist=%s",
++                self.steps_gated,
++                self.steps_narrowed,
++                self.k_hist[1:],
++            )
++        return k_ver

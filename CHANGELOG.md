@@ -4,6 +4,53 @@ The goal of this recipe is the fastest DeepSeek-V4.1-Flash on 4x A100 80GB. Ever
 (speed against the previous setup measured in the same window, output drift and evals against it, stability under load)
 goes into the repository with a dated entry here. Numbers are for one replica (4 GPUs).
 
+## 2026-12-16: v3 decode stack, S4b drafter overlay, and hybrid Engram prefill + stability pack (now the defaults)
+
+- **What:**
+  - **`v3` decode stack** (`v3/diffs/`, `v3/extra/`, `v3/native/` built from source by `build_engine_patches.sh`):
+    L2-streaming CUDA `markov_gemv_blockmax` for `B=1`, 1-launch 3-layer DSpark context KV RMSNorm/RoPE/MXFP8 insert,
+    fused Triton SWA decode metadata, lock-free `S=1` TP4 `M=17..64` `ksplit_nobarrier` decode GEMM configs, thin decode
+    gather thresholds (`4096 B` / `16` rows), bit-exact GPU-dynamic MoE W2 tile selection (`w2_dyn2_fsum`), sign-magnitude
+    INT8 group-128 shared `lm_head` (`FREE_BF16=1`, `MAX_M=4096`, freeing the BF16 head before KV reservation), zero-sync
+    device-side `is_padding` confidence-gated verification masking, and per-request dynamic `K=7/9` draft blocks (`L=9`
+    graphs captured only for `n <= 2`).
+  - **Optional `S4b` unified `K=5..9` DSpark drafter overlay** (`overlay-s4b-drafter.safetensors`, 7.85 GB, 2,386
+    `mtp.0..2` tensors, MIT, hosted in
+    [DeepSeek-V4.1-Flash-1214-OpenUncensored-Overlay](https://huggingface.co/darkmaniac7/DeepSeek-V4.1-Flash-1214-OpenUncensored-Overlay)):
+    adapts all 384 MXFP4 routed experts and dense parameters across `mtp.0..2` with joint 9-position confidence-head
+    calibration. Drop-in overlay assembled by `build_ou_view.py view --drafter-overlay` (zero extra VRAM, zero extra
+    draft latency). Users staying on stock drafter weights run `SPEC_PROFILE=v3-stock` (`K=7`, zero drafter overlay).
+  - **Hybrid Engram eager-prefill and stability pack** (`cherry/diffs/`, `cherry/native/engram_cpu_gather.cpp` compiled
+    to `_dsv41_engram_cpu.so`, Apache-2.0, adapted from [HalfVulpes/Deepinfer-SM80](https://github.com/HalfVulpes/Deepinfer-SM80)
+    at commit `7faec340`): AVX2/OpenMP eager-prefill Engram gather directly over `/engram-shm` mmaps for `T >= 256` (zero
+    extra host RAM; CUDA-graph decode stays on `cudaLaunchHostFunc`), `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`,
+    `--long-prefill-token-threshold=1536 --long-prefill-token-threshold-adaptive`, plus KV-abort FIFO race guard
+    (`OffloadingConnector`), streaming tool-call parser recovery, thinking/tool-name/JSON HTTP 400 validation guards,
+    Engram VL sentinel bounds guard, and MoE prefill workspace LRU / bounds guards.
+  - **Profiles:** `SPEC_PROFILE=v3` (default, pair with S4b overlay) | `v3-stock` (zero drafter overlay) | `v3-k7` (fixed
+    K=7 with S4b overlay) | `f4` (1-flag rollback to prior release) | `k5`. `CHERRY_PROFILE=auto` (default: `on` for
+    `v3*`, `off` for `f4`/`k5`) | `on` | `off`.
+- **Measured vs previous release (`F4 + m16 + PG1`, one replica, 4x A100 80GB PCIe, 300 W, HBM OC + +200 MHz core):**
+  - `decode.py` 1x512 (Python, 1u): `547.4 -> 596.6 tok/s` (`v3-stock`) / **`602.8 tok/s`** (`v3`, `+10.1%`; `599.9` with
+    hybrid prefill pack active).
+  - 4-code mean (`py/go/rs/ts`, 1u): `470.9 -> 495.5` (`v3-stock`) / **`501.3 tok/s`** (`v3`, `+6.5%`).
+  - Forced `k=7` (`decode.py`, 1u): `541.7` (`5.62` tok/step) -> `552.7` (`v3-stock`) / **`605.9 tok/s`** (`v3`, `6.16`
+    tok/step, `-206 us/step`, `+11.9%`).
+  - Structured (1u): `663.2 -> 686.8` (`v3-stock`) / **`869.1 tok/s`** (`v3`, `+31.0%`).
+  - Prose (1u): `312.5 -> 335.8` (`v3-stock`) / **`335.0 tok/s`** (`v3`, `+7.2%`); Prose (8u aggregate): `965 -> 1,018`
+    (`v3-stock`) / **`1,026 tok/s`** (`v3`, `+6.3%`).
+  - Code 1u (multi-lang / JSON / Edit / JSON-TF): `428 / 553 / 692 / 727` -> `431 / 562 / 699 / 735` (`v3-stock`) /
+    **`432 / 595 / 731 / 817`** (`v3`, `+0.9%` to `+12.4%`).
+  - Cold prefill: 64K `10,398 -> 11,275 tok/s` (`+8.4%`, 3/3 needle); 100K `10,282 / 10,410 -> 11,168 / 11,387 tok/s`
+    (`+8.6%` to `+9.4%`); 512K `9,317 -> 10,404 tok/s` (`+11.7%`, 3/3 needle); 1M `7,938 -> 8,815 tok/s` (`+11.1%`,
+    `-10.2 s` TTFT, 3/3 needle, 0 OOM).
+  - Peak VRAM (1M prefill + 20u decode): `79.26 -> 79.09 GiB` (`v3-stock`) / **`79.11 GiB`** (`v3`, `-160 MiB` lower).
+- **Quality:** 64-prompt KL against stock unchanged (`0.01708 / 0.9729` top-1 -> `0.01710 / 0.9743` on `v3-stock`,
+  `0.01711 / 0.9743` on `v3`).
+- **Operational note:** issue one ~64K-token warmup prefill after startup so worker page-table entries on the
+  `/engram-shm` mmaps are populated before live long-context traffic.
+- Details: [README, v3 decode stack, S4b drafter, and hybrid Engram prefill](README.md#v3-decode-stack-s4b-drafter-and-hybrid-engram-prefill).
+
 ## 2026-12-15: full-size quality benchmarks
 
 - **What:** OU against stock on full test sets, both on the current production config (F4 + m16 + PG1, 1M context), one

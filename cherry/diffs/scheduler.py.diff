@@ -1,0 +1,87 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/core/sched/scheduler.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Adds bounded FIFO tracking for aborted KV loads (OffloadingConnector race fix) when VLLM_DSV41_CHERRY_KV_ABORT_FIX=1.
+sha256 of the original file:     42f8a31f6194a5ae6c3637b7c5e1730219a7e3037c704850aab218ff29299f79
+sha256 of the file after patch:  52e809cdeb3ccbd79ced516081f3d0b5c71da2ba44d60770f78a95178e06a3bd
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,6 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ import itertools
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable
+@@ -553,6 +556,10 @@
+         )
+         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
+         self._aborted_kv_loads: set[str] = set()
++        # Cherry-pick 61145df9 (Apache-2.0, DeepInfer-SM80): bounded FIFO of
++        # aborted/failed WAITING_FOR_REMOTE_KVS request IDs recently freed upon
++        # finished_recving, gated by VLLM_DSV41_CHERRY_KV_ABORT_FIX=1.
++        self._freed_aborted_kv_loads: dict[str, None] = {}
+ 
+     def _drafts_unused(
+         self, request: Request, num_computed_tokens: int, num_new_tokens: int
+@@ -4133,11 +4140,47 @@
+                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+             else:
+                 assert RequestStatus.is_finished(req.status)
++                was_aborted_kv_load = req_id in self._aborted_kv_loads
+                 self._aborted_kv_loads.discard(req_id)
+                 self._free_blocks(self.requests[req_id])
++                import os as _os
++                if (
++                    was_aborted_kv_load
++                    and _os.environ.get("VLLM_DSV41_CHERRY_KV_ABORT_FIX", "0") == "1"
++                ):
++                    self._freed_aborted_kv_loads[req_id] = None
++                    if len(self._freed_aborted_kv_loads) > 1024:
++                        self._freed_aborted_kv_loads.pop(
++                            next(iter(self._freed_aborted_kv_loads))
++                        )
++        import os as _os
++        _kv_abort_fix = _os.environ.get("VLLM_DSV41_CHERRY_KV_ABORT_FIX", "0") == "1"
+         for req_id in kv_connector_output.finished_sending or ():
+             logger.debug("Finished sending KV transfer for request %s", req_id)
+-            assert req_id in self.requests
++            if _kv_abort_fix:
++                if req_id in self._aborted_kv_loads:
++                    logger.debug(
++                        "Deferring finished_sending for in-flight aborted KV load %s",
++                        req_id,
++                    )
++                    continue
++                if req_id not in self.requests:
++                    if req_id in self._freed_aborted_kv_loads:
++                        del self._freed_aborted_kv_loads[req_id]
++                        logger.debug(
++                            "Ignoring late finished_sending for already-freed "
++                            "aborted KV load %s",
++                            req_id,
++                        )
++                        continue
++                    logger.warning(
++                        "Ignoring finished_sending for unknown/already-freed "
++                        "request %s",
++                        req_id,
++                    )
++                    continue
++            else:
++                assert req_id in self.requests
+             self._free_blocks(self.requests[req_id])
+ 
+     def _update_requests_with_invalid_blocks(

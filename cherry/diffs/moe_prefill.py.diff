@@ -1,0 +1,93 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/model_executor/layers/fused_moe/moe_prefill.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Adds stream-keyed workspace LRU and bounds guards when VLLM_DSV41_CHERRY_MOE_PREFILL_FIX=1.
+sha256 of the original file:     ec4447793a5a25271d11f8788c9686b59b9314537ca6480b2a5b7b5c52ef5713
+sha256 of the file after patch:  d6681f2a1350ba55db249b2cec6d082ba1563a1d598234624cff8acc2a8716b3
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/model_executor/layers/fused_moe/moe_prefill.py
++++ b/vllm/model_executor/layers/fused_moe/moe_prefill.py
+@@ -1,4 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ """DSV4.1 MXFP4 split-list prefill; opt-in dispatch lives in marlin_moe.py.
+ 
+ Gated on VLLM_DSV41_MOE_PREFILL_SPLIT=1 (off by default on TEP4).
+@@ -9,6 +11,7 @@
+ """
+ 
+ import os
++from functools import lru_cache
+ 
+ import torch
+ 
+@@ -53,6 +56,12 @@
+     return _SPLIT_ALIGN_OP
+ 
+ 
++@lru_cache(maxsize=8)
++def _eager_workspace(stream, capacity, experts):
++    with torch.cuda.stream(stream):
++        return _alloc_workspace(stream.device, capacity, experts)
++
++
+ def _alloc_workspace(dev, T, E):
+     def empty(n):
+         return torch.empty(n, device=dev, dtype=torch.int32)
+@@ -158,19 +167,31 @@
+ 
+ 
+ def lists(ids, E=384, expert_map=None):
++    _cherry_fix = os.environ.get("VLLM_DSV41_CHERRY_MOE_PREFILL_FIX", "0") == "1"
++    if _cherry_fix and ids.dtype == torch.int64:
++        bound = E if expert_map is None else expert_map.numel()
++        ids = ids.masked_fill((ids < 0) | (ids >= bound), -1).int()
+     T = ids.numel()
+     dev = ids.device
+-    capturing = torch.cuda.is_current_stream_capturing()
++    if _cherry_fix:
++        with torch.cuda.device(dev):
++            capturing = torch.cuda.is_current_stream_capturing()
++            cur_stream = None if capturing else torch.cuda.current_stream(dev)
++    else:
++        capturing = torch.cuda.is_current_stream_capturing()
++        cur_stream = None if capturing else torch.cuda.current_stream(dev)
+     table = _TABLES.get(dev)
+     if table is None or table.shape[0] <= T:
+         if capturing:
+             return None
+         table = split.cover_table(max(T, _DEFAULT_TABLE_T)).to(dev)
+-        torch.cuda.current_stream(dev).synchronize()
++        cur_stream.synchronize()
+         _TABLES[dev] = table
+ 
+     if capturing:
+         ws = _alloc_workspace(dev, T, E)
++    elif _cherry_fix:
++        ws = _eager_workspace(cur_stream, max(T, _DEFAULT_TABLE_T), E)
+     else:
+         ws_key = (dev, E)
+         ws = _WORKSPACES.get(ws_key)
+@@ -178,6 +199,13 @@
+             ws = _alloc_workspace(dev, max(T, _DEFAULT_TABLE_T), E)
+             _WORKSPACES[ws_key] = ws
+ 
++    if _cherry_fix and T == 0:
++        ws["ntpp"].zero_()
++        return [
++            (bs, ws["s"][i], ws["e"][i], ws["ntpp"][i : i + 1])
++            for i, bs in enumerate(split.SIZES)
++        ]
++
+     op = _get_split_align_op() if E <= 512 else None
+     if op is not None:
+         ids_i32 = (

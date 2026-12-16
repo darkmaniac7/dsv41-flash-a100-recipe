@@ -1,0 +1,177 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Combines the m16 router fix (9-16 rows) with bit-exact GPU-dynamic MoE W2 tile selection (w2_dyn2_fsum).
+sha256 of the original file:     cc5def4069eb4a27538606bc043f29c3220f28cff6127d367dd710dfe7b11e8e
+sha256 of the file after patch:  424c2692f68144182d6eba9d1163dc3138eb7d3b1ee7876aa9a7add75cbe268a
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py
++++ b/vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py
+@@ -525,6 +525,10 @@
+         )
+     )
+ 
++    # m16 router fix (2026-12-15): at 9..16 rows the fused-align m16 router kernel (16.8-18.2 us isolated, 26.8 us in-model) is
++    # slower than the two-kernel gate/top-k (10.9-11.2 us; same top-k bits) plus the regular moe_align_block_size.
++    if do_align and 8 < M <= 16 and os.environ.get("VLLM_DSV41_ROUTER_M16_NOALIGN", "0") == "1":
++        do_align = False
+     dev = hidden_states.device
+     sk_scr = 7 if E == 384 else 10
+     fgta_sent = _fgta_sent(dev) if (M >= 3 and E != 384) else None
+@@ -2008,7 +2012,55 @@
+     if fsum:
+         y = output if output is not None else torch.empty_like(hidden_states)
+         if expert_map is None:
+-            ops2.gemm(
++            _used_w2_dyn_f = False
++            if ni == 576 and dq == 3 and w2_cfg == 11:
++                from vllm.model_executor.kernels.linear.mxfp8 import dsv41_densew4
++
++                if dsv41_densew4.moe_w2_dyn_enabled():
++                    dsv41_densew4.ops().w2_dyn2_fsum(
++                        h,
++                        w2,
++                        w2s,
++                        sorted_token_ids,
++                        expert_ids,
++                        num_tokens_post_padded,
++                        tw,
++                        topk,
++                        slots,
++                        s_order,
++                        ctr,
++                        sync,
++                        out,
++                        y,
++                        dsv41_densew4.moe_w2_dyn_thresh(),
++                    )
++                    _used_w2_dyn_f = True
++            if not _used_w2_dyn_f:
++                ops2.gemm(
++                    h,
++                    w2,
++                    w2s,
++                    sorted_token_ids,
++                    expert_ids,
++                    num_tokens_post_padded,
++                    tw,
++                    topk,
++                    slots,
++                    ni,
++                    _K,
++                    False,
++                    w2_cfg,
++                    dq,
++                    True,
++                    0.0,
++                    s_order,
++                    ctr,
++                    sync,
++                    out,
++                    y,
++                )
++        else:
++            ops2.gemm_ep(
+                 h,
+                 w2,
+                 w2s,
+@@ -2030,16 +2082,42 @@
+                 sync,
+                 out,
+                 y,
++                topk_ids,
++                expert_map,
++                global_e,
+             )
+-        else:
+-            ops2.gemm_ep(
++        return y, True
++    dummy = torch.empty(0, dtype=torch.bfloat16, device=dev)
++    tw_w2 = tw if mul_topk_weights_in_gemm2 else torch.empty(0, dtype=torch.float32, device=dev)
++    if expert_map is None:
++        _used_w2_dyn = False
++        if ni == 576 and dq == 3 and mul_topk_weights_in_gemm2 and w2_cfg == 11:
++            from vllm.model_executor.kernels.linear.mxfp8 import dsv41_densew4
++
++            if dsv41_densew4.moe_w2_dyn_enabled():
++                dsv41_densew4.ops().w2_dyn2(
++                    h,
++                    w2,
++                    w2s,
++                    sorted_token_ids,
++                    expert_ids,
++                    num_tokens_post_padded,
++                    tw_w2,
++                    slots,
++                    ctr,
++                    out,
++                    dsv41_densew4.moe_w2_dyn_thresh(),
++                )
++                _used_w2_dyn = True
++        if not _used_w2_dyn:
++            ops2.gemm(
+                 h,
+                 w2,
+                 w2s,
+                 sorted_token_ids,
+                 expert_ids,
+                 num_tokens_post_padded,
+-                tw,
++                tw_w2,
+                 topk,
+                 slots,
+                 ni,
+@@ -2047,44 +2125,14 @@
+                 False,
+                 w2_cfg,
+                 dq,
+-                True,
++                False,
+                 0.0,
+-                s_order,
++                0,
+                 ctr,
+                 sync,
+                 out,
+-                y,
+-                topk_ids,
+-                expert_map,
+-                global_e,
++                dummy,
+             )
+-        return y, True
+-    dummy = torch.empty(0, dtype=torch.bfloat16, device=dev)
+-    tw_w2 = tw if mul_topk_weights_in_gemm2 else torch.empty(0, dtype=torch.float32, device=dev)
+-    if expert_map is None:
+-        ops2.gemm(
+-            h,
+-            w2,
+-            w2s,
+-            sorted_token_ids,
+-            expert_ids,
+-            num_tokens_post_padded,
+-            tw_w2,
+-            topk,
+-            slots,
+-            ni,
+-            _K,
+-            False,
+-            w2_cfg,
+-            dq,
+-            False,
+-            0.0,
+-            0,
+-            ctr,
+-            sync,
+-            out,
+-            dummy,
+-        )
+     else:
+         ops2.gemm_ep(
+             h,

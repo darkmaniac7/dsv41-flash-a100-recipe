@@ -1,0 +1,368 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/parser/engine/parser_engine.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Adds DeepSeek-V4.1 tool-call parser recovery logic when VLLM_DSV41_CHERRY_PARSER_RECOVERY=1.
+sha256 of the original file:     d00ee309da0a49b243a06b820a59725426abd65dd48b08a4a19afef339f14354
+sha256 of the file after patch:  1b83ee3e83c9c8d9d876e7400f2ba853972d15ecf35e7a122ba42cdb500dd734
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/parser/engine/parser_engine.py
++++ b/vllm/parser/engine/parser_engine.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ """Parser engine base that handles both reasoning and tool call
+ extraction with a single `StreamingParserEngine`.
+ """
+@@ -69,6 +71,8 @@
+         "_streamed_joined",
+         "extend_open_value",
+         "open_value_streams",
++        "open_value_may_be_null",
++        "truncated",
+         "_name_window",
+         "_name_parts_seen",
+         "_json_name",
+@@ -80,11 +84,13 @@
+         self._args_parts: list[str] = []
+         self._args_joined: str | None = ""
+         self.name_sent: bool = False
+-        self.string_keys: set[str] | None = None
++        self.string_keys: dict[str, bool] | None = None
+         self._streamed_parts: list[str] = []
+         self._streamed_joined: str | None = ""
+         self.extend_open_value: ArgValueExtender | None = None
+         self.open_value_streams: bool = False
++        self.open_value_may_be_null: bool = False
++        self.truncated: bool = False
+         self._name_window = ""
+         self._name_parts_seen = 0
+         self._json_name: str | None = None
+@@ -390,8 +396,8 @@
+ 
+     @staticmethod
+     def _safe_arg_prefix(
+-        json_str: str, string_keys: set[str] | None = None
+-    ) -> tuple[str, bool]:
++        json_str: str, string_keys: dict[str, bool] | None = None
++    ) -> tuple[str, bool, bool]:
+         """Return the prefix of *json_str* up to the last top-level value.
+ 
+         Middle values (followed by a comma) are stable across streaming
+@@ -400,12 +406,14 @@
+         ticks, which would violate the `startswith(prev)` prefix invariant.
+         String values for keys in `string_keys` are prefix-stable, so stream
+         their unterminated content instead of buffering long arguments until
+-        the closing tag arrives.
++        the closing tag arrives.  A nullable key (mapped to `True`) is held
++        while its value can still become `null`.
+ 
+         Also returns whether the returned prefix stops inside that trailing
+         string, so streamed text may be appended to it.  This holds even when
+         *json_str* closes the string: converters serialise an open raw value
+-        as a closed JSON string.
++        as a closed JSON string.  The last element reports that a nullable
++        value was held, so the next delta should reconvert it.
+         """
+         last_colon = -1
+         last_key: str | None = None
+@@ -438,15 +446,22 @@
+                 last_key = pending_key
+                 pending_key = None
+         if last_colon < 0:
+-            return "", False
++            return "", False, False
+         end = last_colon + 1
+         while end < len(json_str) and json_str[end] in (" ", "\t", "\n", "\r"):
+             end += 1
++        nullable = (
++            string_keys is not None
++            and last_key is not None
++            and string_keys.get(last_key, False)
++        )
+         if end >= len(json_str) or json_str[end] != '"':
+-            return json_str[:end], False
++            # A nullable value coerced to `null` may still grow into a string.
++            return json_str[:end], False, nullable and json_str.startswith("null", end)
+         if string_keys is not None and last_key not in string_keys:
+-            return json_str[:end], False
++            return json_str[:end], False, False
+ 
++        close = len(json_str)
+         escape = False
+         for i in range(end + 1, len(json_str)):
+             c = json_str[i]
+@@ -457,25 +472,36 @@
+                 escape = True
+                 continue
+             if c == '"':
+-                return json_str[:i], True
+-        return json_str, True
++                close = i
++                break
++        if nullable:
++            try:
++                value = json.loads(json_str[end:close] + '"')
++            except json.JSONDecodeError:
++                value = None
++            if value is not None and "null".startswith(value.strip(" \t\n\r").lower()):
++                return json_str[:end], False, True
++        return json_str[:close], True, False
+ 
+     @staticmethod
+-    def _streamable_string_keys(properties: dict) -> set[str] | None:
+-        """Return keys whose trailing string values can safely stream.
++    def _streamable_string_keys(properties: dict) -> dict[str, bool] | None:
++        """Map keys whose trailing string values can stream to nullability.
+ 
+         `None` means there is no schema, so all string values keep their
+         JSON representation as strings.  With a schema, only fields that can
+         remain strings are safe to emit before the value is closed; fields
+-        coerced to bool/number/null/object/array may serialize differently.
++        coerced to bool/number/object/array may serialize differently.  A
++        nullable string only becomes `null` for the text `null`, so it maps
++        to `True` and streams once its value cannot be that.
+         """
+         if not properties:
+             return None
+ 
+-        streamable: set[str] = set()
++        streamable: dict[str, bool] = {}
+         for key, schema in properties.items():
+-            if set(extract_types_from_schema(schema)) == {"string"}:
+-                streamable.add(key)
++            types = set(extract_types_from_schema(schema))
++            if types in ({"string"}, {"string", "null"}):
++                streamable[key] = "null" in types
+         return streamable
+ 
+     def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+@@ -1068,8 +1094,8 @@
+         if idx >= len(self._tool_slots):
+             return
+ 
+-        remaining = self._flush_arg_converter(idx) if self._emit_arg_deltas else None
+         slot = self._tool_slots[idx]
++        slot.truncated = slot.truncated or event.truncated
+ 
+         if not slot.name_sent:
+             name = slot.name or self._try_extract_name(idx) or ""
+@@ -1080,6 +1106,11 @@
+                     find_tool_properties(self._tools, name)
+                 )
+                 self._ensure_tool_id(slot, name)
++                remaining = (
++                    self._flush_arg_converter(idx, partial=slot.truncated)
++                    if self._emit_arg_deltas
++                    else None
++                )
+                 deltas.append(
+                     DeltaToolCall(
+                         index=idx,
+@@ -1091,9 +1122,14 @@
+                         ),
+                     )
+                 )
+-                remaining = None
++            return
+ 
+-        if remaining and slot.name_sent:
++        remaining = (
++            self._flush_arg_converter(idx, partial=slot.truncated)
++            if self._emit_arg_deltas
++            else None
++        )
++        if remaining:
+             deltas.append(
+                 DeltaToolCall(
+                     index=idx,
+@@ -1160,7 +1196,11 @@
+                 slot.append_streamed(diff)
+                 return diff
+             slot.extend_open_value = None
+-        elif structural is not None and structural.isdisjoint(raw_delta):
++        elif (
++            structural is not None
++            and not slot.open_value_may_be_null
++            and structural.isdisjoint(raw_delta)
++        ):
+             return None
+ 
+         try:
+@@ -1177,7 +1217,10 @@
+             current_json = self._fix_arg_types(current_json, slot.name)
+ 
+         prev = slot.streamed_json
+-        safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)
++        safe_json, value_streams, may_be_null = self._safe_arg_prefix(
++            current_json, slot.string_keys
++        )
++        slot.open_value_may_be_null = may_be_null
+ 
+         if not safe_json:
+             self._hold_open_value(slot)
+@@ -1191,34 +1234,136 @@
+             return None
+ 
+         slot.streamed_json = safe_json
+-        if self._arg_value_extender is not None:
++        if self._arg_value_extender is not None and not may_be_null:
+             # Deltas that only extend the open value skip the conversion above.
+             slot.extend_open_value = self._arg_value_extender(slot.args)
+             slot.open_value_streams = value_streams
+         return safe_json[len(prev) :] or None
+ 
+-    def _flush_arg_converter(self, idx: int) -> str | None:
++    @staticmethod
++    def _reconcile_streamed_json(prev: str, final_json: str | None) -> str | None:
++        """Build a valid JSON suffix closing *prev* and applying *final_json*.
++
++        When a streamed prefix diverges from *final_json* (for instance, a
++        repeated parameter key overwrote an already-streamed value, or hybrid
++        tag healing rewrote a value on flush), emitting nothing would leave the
++        client with unclosed, syntactically invalid JSON. Instead, close the
++        open token in *prev* and append any updated or missing top-level keys
++        from *final_json* so standard JSON parsers (last-write-wins) decode the
++        exact final object.
++        """
++        if not prev:
++            return final_json or None
++        try:
++            json.loads(prev)
++            return None
++        except (json.JSONDecodeError, ValueError):
++            pass
++
++        final_obj: dict[str, object] = {}
++        if final_json:
++            try:
++                parsed_final = json.loads(final_json)
++                if isinstance(parsed_final, dict):
++                    final_obj = parsed_final
++            except (json.JSONDecodeError, ValueError):
++                pass
++
++        in_string = False
++        escape = False
++        depth = 0
++        string_start = -1
++        pending_key: str | None = None
++        last_key: str | None = None
++        expecting_value = False
++        for i, c in enumerate(prev):
++            if escape:
++                escape = False
++                continue
++            if in_string:
++                if c == "\\":
++                    escape = True
++                elif c == '"':
++                    in_string = False
++                    if depth == 1 and string_start >= 0:
++                        pending_key = prev[string_start + 1 : i]
++                continue
++            if c == '"':
++                in_string = True
++                string_start = i
++                if expecting_value:
++                    expecting_value = False
++            elif c in ("{", "["):
++                depth += 1
++                if expecting_value:
++                    expecting_value = False
++            elif c in ("}", "]"):
++                depth -= 1
++            elif c == ":" and depth == 1:
++                last_key = pending_key
++                pending_key = None
++                expecting_value = True
++            elif c not in (" ", "\t", "\n", "\r") and expecting_value:
++                expecting_value = False
++
++        close_tail = ""
++        if in_string:
++            close_tail = '\\"' if escape else '"'
++        elif expecting_value:
++            if last_key is not None and last_key in final_obj:
++                close_tail = json.dumps(final_obj[last_key], ensure_ascii=False)
++            else:
++                close_tail = "null"
++
++        try:
++            prefix_obj = json.loads(prev + close_tail + "}")
++        except (json.JSONDecodeError, ValueError):
++            return None
++        if not isinstance(prefix_obj, dict):
++            return None
++
++        extra_parts: list[str] = []
++        for k, v in final_obj.items():
++            if k not in prefix_obj or prefix_obj[k] != v:
++                extra_parts.append(
++                    f", {json.dumps(k, ensure_ascii=False)}: "
++                    f"{json.dumps(v, ensure_ascii=False)}"
++                )
++
++        suffix = close_tail + "".join(extra_parts) + "}"
++        try:
++            json.loads(prev + suffix)
++        except (json.JSONDecodeError, ValueError):
++            return None
++        return suffix
++
++    def _flush_arg_converter(self, idx: int, *, partial: bool = False) -> str | None:
+         converter = self._arg_converter
+         if converter is None:
+             return None
+ 
+         slot = self._tool_slots[idx]
+         try:
+-            final_json = converter(slot.args, False)
++            final_json = converter(slot.args, partial)
+         except (json.JSONDecodeError, ValueError, TypeError):
+             logger.debug("arg converter failed (flush): %s", slot.args[:80])
+-            return None
++            final_json = None
+ 
+         if final_json:
+             final_json = self._fix_arg_types(final_json, slot.name)
+ 
+         prev = slot.streamed_json
+-        if final_json and len(final_json) > len(prev):
+-            if prev and not final_json.startswith(prev):
+-                return None
+-            diff = final_json[len(prev) :]
+-            slot.streamed_json = final_json
+-            return diff
++        if final_json and final_json.startswith(prev):
++            if len(final_json) > len(prev):
++                diff = final_json[len(prev) :]
++                slot.streamed_json = final_json
++                return diff
++            return None
++        if prev:
++            suffix = self._reconcile_streamed_json(prev, final_json)
++            if suffix is not None:
++                slot.streamed_json = prev + suffix
++                return suffix
+         return None
+ 
+     _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)"')
+@@ -1251,7 +1396,7 @@
+                 converter = self._arg_converter
+                 if converter is not None:
+                     try:
+-                        args_json = converter(raw_body, False)
++                        args_json = converter(raw_body, slot.truncated)
+                     except (json.JSONDecodeError, ValueError, TypeError):
+                         logger.debug(
+                             "arg converter failed (extract): %s", raw_body[:80]

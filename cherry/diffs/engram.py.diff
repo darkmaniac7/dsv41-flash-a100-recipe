@@ -1,0 +1,128 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/common/engram.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Adds Engram VL sentinel out-of-bounds map_size guard when VLLM_DSV41_CHERRY_ENGRAM_VL_GUARD=1.
+sha256 of the original file:     4b5dad13fc36098762b3d8ca06c8dce6ec4108b6282b35cfaa5e9c46bf27b828
+sha256 of the file after patch:  15dd55d834bb38191ef0d975bb49b5fc2e77ea138311b0fd0644ef34b9a8e643
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ """Engram: n-gram hash lookups gated into the hyper-connection stream.
+ 
+ Port of the reference `inference/engram.py` + `Engram` /
+@@ -294,6 +296,8 @@
+     position_stride,
+     query_stride,
+     num_query_rows,
++    map_size,
++    GUARD_OOB: tl.constexpr,
+     MAX_NGRAM: tl.constexpr,
+     num_heads,
+     BLOCK_T: tl.constexpr,
+@@ -325,7 +329,7 @@
+         hi = tl.where(active & ~right, mid, hi)
+     req = tl.minimum(lo, num_query_rows - 1).to(tl.int64)
+     chunk_idx = tl.load(query_start_loc + req * query_stride)
+-    chunk_idx = tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
++    chunk_idx = tl.maximum(0, tl.minimum(chunk_idx, num_tokens - 1)).to(tl.int64) if GUARD_OOB else tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
+     chunk_start = tl.load(positions + chunk_idx * position_stride)
+     position = tl.load(positions + token * position_stride, valid, other=0).to(tl.int64)
+     head = tl.arange(0, BLOCK_H)
+@@ -338,7 +342,13 @@
+         batch_token = tl.load(
+             input_ids + batch_idx * input_stride, valid & in_batch, other=0
+         )
+-        batch_source = tl.load(token_map + batch_token, valid & in_batch, other=0)
++        if GUARD_OOB:
++            # Cherry-pick DeepInfer-SM80 (Apache-2.0): out-of-map VL sentinels
++            # block older context like explicit dead tokens instead of reading OOB.
++            mapped = valid & in_batch & (batch_token >= 0) & (batch_token < map_size)
++            batch_source = tl.load(token_map + batch_token, mapped, other=dead_id)
++        else:
++            batch_source = tl.load(token_map + batch_token, valid & in_batch, other=0)
+         batch_dead = tl.load(
+             dead_mask + batch_idx * mask_stride, valid & in_batch, other=False
+         )
+@@ -352,20 +362,36 @@
+             in_window,
+             other=-1,
+         )
+-        known = in_window & (window_token >= 0)
+-        window_source = tl.load(token_map + window_token, known, other=0)
+-        window_dead = tl.load(
+-            lookback_dead_mask
+-            + req * lookback_mask_row_stride
+-            + col * lookback_mask_col_stride,
+-            known,
+-            other=False,
+-        )
+-        window_source = tl.where(window_dead, dead_id, window_source)
+-
+-        source = tl.where(
+-            in_batch, batch_source, tl.where(known, window_source, pad_id)
+-        ).to(tl.int64)
++        if GUARD_OOB:
++            known = in_window & (window_token >= 0) & (window_token < map_size)
++            window_source = tl.load(token_map + window_token, known, other=0)
++            window_dead = tl.load(
++                lookback_dead_mask
++                + req * lookback_mask_row_stride
++                + col * lookback_mask_col_stride,
++                known,
++                other=False,
++            )
++            window_source = tl.where(window_dead | ~known, dead_id, window_source)
++            source = tl.where(
++                in_batch,
++                batch_source,
++                tl.where(in_window & (window_token >= 0), window_source, pad_id),
++            ).to(tl.int64)
++        else:
++            known = in_window & (window_token >= 0)
++            window_source = tl.load(token_map + window_token, known, other=0)
++            window_dead = tl.load(
++                lookback_dead_mask
++                + req * lookback_mask_row_stride
++                + col * lookback_mask_col_stride,
++                known,
++                other=False,
++            )
++            window_source = tl.where(window_dead, dead_id, window_source)
++            source = tl.where(
++                in_batch, batch_source, tl.where(known, window_source, pad_id)
++            ).to(tl.int64)
+         blocked |= (lookback < 0) | (source == dead_id)
+         value = tl.where(blocked, pad_id, source)
+         multiplier = tl.load(multipliers + layer * MAX_NGRAM + shift)
+@@ -474,6 +500,9 @@
+         )
+         if num_tokens == 0:
+             return output
++        _guard_oob = os.environ.get("VLLM_DSV41_CHERRY_ENGRAM_VL_GUARD", "0") == "1"
++        if _guard_oob and query_start_loc.numel() < 2:
++            raise ValueError("Missing Engram query boundaries")
+         _hash_ids_kernel[(triton.cdiv(num_tokens, 32), num_layers)](
+             input_ids,
+             self.token_map,
+@@ -493,6 +522,8 @@
+             position_stride=positions.stride(0),
+             query_stride=query_start_loc.stride(0),
+             num_query_rows=query_start_loc.numel() - 1,
++            map_size=self.token_map.numel(),
++            GUARD_OOB=_guard_oob,
+             MAX_NGRAM=max_ngram,
+             num_heads=num_heads,
+             BLOCK_T=32,

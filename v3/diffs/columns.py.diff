@@ -1,0 +1,39 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds configurable AMPERE_COLUMN_GATHER_MAX_ROW_BYTES / AMPERE_AG_MAX_ROWS thresholds for thin decode gathers.
+sha256 of the original file:     af8ed402523ff183ec1ffb14e4460c7f019831df6072f27cc92f87be0142cf1e
+sha256 of the file after patch:  592131a4c71a07808abcd4ef0c00f9a29093445ad23e6fb10beb1db356369a31
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py
+@@ -148,6 +148,23 @@
+     """`LogitsProcessor` gathering the vocabulary shards with
+     `all_gather_columns`."""
+ 
++    def _apply_head(
++        self,
++        lm_head,
++        hidden_states: torch.Tensor,
++        embedding_bias: torch.Tensor | None,
++    ) -> torch.Tensor:
++        if embedding_bias is None and (
++            self.head_dtype is None or self.head_dtype == hidden_states.dtype
++        ):
++            from vllm.model_executor.kernels.linear.mxfp8 import dsv41_densew4
++
++            if dsv41_densew4.lmhead_use_target():
++                out = dsv41_densew4.try_apply_lmhead(lm_head, hidden_states)
++                if out is not None:
++                    return out
++        return super()._apply_head(lm_head, hidden_states, embedding_bias)
++
+     def _gather_logits(self, logits: torch.Tensor) -> torch.Tensor:
+         """The logits over the whole vocabulary, on every rank."""
+         if self.use_all_gather and logits.dim() == 2:

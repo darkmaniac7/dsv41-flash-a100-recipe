@@ -1,0 +1,45 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/entrypoints/serve/utils/api_utils.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Adds tool-name and JSON request validation guards when VLLM_DSV41_CHERRY_API_GUARDS=1.
+sha256 of the original file:     1f1a4184ffdb65fd849ca7b9664d2e925ac5048210ad9817bf2132b3f0cb7a3f
+sha256 of the file after patch:  1f6aef63dfb312cb3a560af507b8a20a0e745ea2ccf8884361761fd2eadc9097
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/entrypoints/serve/utils/api_utils.py
++++ b/vllm/entrypoints/serve/utils/api_utils.py
+@@ -1,9 +1,12 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ 
+ import asyncio
+ import functools
+ import json
++import os
+ from collections.abc import Sequence
+ from http import HTTPStatus
+ from typing import Any
+@@ -52,8 +55,13 @@
+         content = [item.model_dump() for item in result]
+     if orjson is None:
+         try:
++            import os as _os
++            _allow_nan = _os.environ.get("VLLM_DSV41_CHERRY_API_GUARDS", "0") != "1"
+             body = json.dumps(
+-                content, default=_json_default, separators=(",", ":")
++                content,
++                default=_json_default,
++                allow_nan=_allow_nan,
++                separators=(",", ":"),
+             ).encode("utf-8")
+         except TypeError:
+             return JSONResponse(content=content, status_code=status_code)

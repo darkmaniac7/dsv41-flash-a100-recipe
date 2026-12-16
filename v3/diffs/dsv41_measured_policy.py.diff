@@ -1,0 +1,56 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/core/sched/dsv41_measured_policy.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Supports extended draft width K up to VLLM_DSV41_EXT_K and confidence-gated verification.
+sha256 of the original file:     81bc6aca4b4f820c1dcc1ecc256069392cda9271c4c1407e515f2137672ef7ea
+sha256 of the file after patch:  875e53dd17f99310e540e25746443ff5a05da30b3fed268f074800422cb5b337
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/core/sched/dsv41_measured_policy.py
++++ b/vllm/v1/core/sched/dsv41_measured_policy.py
+@@ -229,10 +229,22 @@
+             raw_rs = os.environ.get("VLLM_DSV41_DECODE_REQ_SIZES", "").strip()
+             if raw_rs and raw_rs.lower() not in ("0", "off", "none"):
+                 req_sizes = [int(x) for x in raw_rs.split(",") if x.strip()]
++        qlen_limits: dict[int, int] = {qlen: max_reqs}
++        if (
++            os.environ.get("VLLM_DSV41_DYN_DRAFT_BLOCK", "0") == "1"
++            and hasattr(vllm_config, "get_decode_cudagraph_query_lens")
++        ):
++            try:
++                ql = vllm_config.get_decode_cudagraph_query_lens(qlen)
++                if isinstance(ql, dict) and ql:
++                    qlen_limits = {int(k): min(int(v), max_reqs) for k, v in ql.items()}
++            except Exception:
++                pass
+         for r in req_sizes or ():
+             r_int = int(r)
+-            if 1 <= r_int <= max_reqs and r_int * qlen <= max_tokens:
+-                by_width.setdefault(qlen, set()).add(r_int)
++            for qw, qmax in qlen_limits.items():
++                if 1 <= r_int <= qmax and r_int * qw <= max_tokens:
++                    by_width.setdefault(qw, set()).add(r_int)
+ 
+         raw_sub = os.environ.get(
+             "VLLM_DSV41_SUBWIDTH_GRAPHS", "1:1-5;2:2-5;4,8,16,32:2-6"
+@@ -312,11 +324,12 @@
+             concurrency, k
+         )
+ 
+-    def allowed_ks(self, concurrency: int, allow_k0: bool) -> list[int]:
++    def allowed_ks(self, concurrency: int, allow_k0: bool, max_k: int = 5) -> list[int]:
+         """Return all in-graph k values for `concurrency` (or all k if none
+-        are captured for this concurrency)."""
++        are captured for this concurrency). F4: `max_k` (default 5, the
++        history policy's tier-1 range) lets the extended-width tier ask for 6..N."""
+         min_k = 0 if allow_k0 else 1
+-        all_ks = list(range(min_k, 6))
++        all_ks = list(range(min_k, max_k + 1))
+         if not self.enabled:
+             return all_ks
+         in_g = [k for k in all_ks if self.in_graph(concurrency, k)]

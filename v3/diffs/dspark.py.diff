@@ -1,0 +1,113 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/nvidia/dspark.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds 1-launch 3-layer DSpark context KV RMSNorm/RoPE/MXFP8 insert and shared INT8 group-128 draft lm_head.
+sha256 of the original file:     a675cad133968be14a540249b616fdfc167deffe461074d1bd152a0395c5c2b0
+sha256 of the file after patch:  9ee4ce36a8a6410c6aef351d63c1ef3b6106d7298d9d8973b0a902c5d7b65616
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/nvidia/dspark.py
++++ b/vllm/models/deepseek_v41/nvidia/dspark.py
+@@ -283,6 +283,54 @@
+         all_kv = self.context_wkv_proj(main_x).view(
+             main_x.shape[0], self.num_dspark_layers, self.config.head_dim
+         )
++        if (
++            os.environ.get("VLLM_DSV41_CTX_KV_FUSED", "0") == "1"
++            and self.num_dspark_layers == 3
++            and self.config.head_dim == 512
++            and context_slot_mappings is not None
++            and len(context_slot_mappings) == 3
++            and all(s is not None for s in context_slot_mappings)
++            and all_kv.is_contiguous()
++            and all_kv.dtype == torch.bfloat16
++            and context_positions.dtype == torch.int64
++        ):
++            a0, a1, a2 = self.layers[0].attn, self.layers[1].attn, self.layers[2].attn
++            c0, c1, c2 = (
++                a0.swa_cache_layer.kv_cache,
++                a1.swa_cache_layer.kv_cache,
++                a2.swa_cache_layer.kv_cache,
++            )
++            if (
++                a0.kv_mxfp8
++                and a1.kv_mxfp8
++                and a2.kv_mxfp8
++                and c0.dtype == torch.uint8
++                and c1.dtype == torch.uint8
++                and c2.dtype == torch.uint8
++                and a0.swa_cache_layer.block_size == a1.swa_cache_layer.block_size == a2.swa_cache_layer.block_size
++                and a0.rotary_emb.cos_sin_cache.dtype == torch.float32
++            ):
++                from vllm.model_executor.kernels.linear.mxfp8 import dsv41_dense_mxfp8
++
++                kops = dsv41_dense_mxfp8._kopt_ops()
++                if kops is not None and hasattr(kops, "dspark_ctx_kv_norm_rope_insert_3l"):
++                    kops.dspark_ctx_kv_norm_rope_insert_3l(
++                        all_kv,
++                        a0.kv_norm.weight.data,
++                        a1.kv_norm.weight.data,
++                        a2.kv_norm.weight.data,
++                        c0.view(c0.shape[0], -1),
++                        c1.view(c1.shape[0], -1),
++                        c2.view(c2.shape[0], -1),
++                        context_slot_mappings[0],
++                        context_slot_mappings[1],
++                        context_slot_mappings[2],
++                        context_positions,
++                        a0.rotary_emb.cos_sin_cache,
++                        float(a0.eps),
++                        int(a0.swa_cache_layer.block_size),
++                    )
++                    return
+         for i, (layer, kv) in enumerate(
+             zip(self.layers, all_kv.unbind(1), strict=True)
+         ):
+@@ -684,16 +732,31 @@
+         """Base logits U_k = lm_head(norm(head_hidden))."""
+         return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
+ 
++    def _try_int8_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        if self._fp8_draft_head is not None:
++            return None
++        from vllm.model_executor.kernels.linear.mxfp8 import dsv41_densew4
++
++        if not dsv41_densew4.lmhead_use_draft():
++            return None
++        return dsv41_densew4.try_apply_lmhead(self.lm_head, self.model.norm(hidden_states))
++
+     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         if self._fp8_draft_head is not None and hidden_states.shape[0] <= 80:
+             local = self._fp8_draft_head(self.model.norm(hidden_states))
+             return self.logits_processor._gather_logits(local)
++        local = self._try_int8_draft_logits(hidden_states)
++        if local is not None:
++            return self.logits_processor._gather_logits(local)
+         return self.compute_logits(hidden_states)
+ 
+     def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         """This TP rank's vocab shard of compute_draft_logits, not gathered."""
+         if self._fp8_draft_head is not None and hidden_states.shape[0] <= 80:
+             return self._fp8_draft_head(self.model.norm(hidden_states))
++        local = self._try_int8_draft_logits(hidden_states)
++        if local is not None:
++            return local
+         return self.logits_processor(
+             self.lm_head, self.model.norm(hidden_states), skip_gather=True
+         )
+@@ -704,6 +767,10 @@
+             logits = self._fp8_draft_head(self.model.norm(hidden_states))
+             self.logits_processor._mask_outside_vocab(logits, self.lm_head)
+             return logits
++        logits = self._try_int8_draft_logits(hidden_states)
++        if logits is not None:
++            self.logits_processor._mask_outside_vocab(logits, self.lm_head)
++            return logits
+         return self.logits_processor.get_shard_logits(
+             self.lm_head, self.model.norm(hidden_states)
+         )

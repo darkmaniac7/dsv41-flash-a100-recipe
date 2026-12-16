@@ -1,0 +1,5 @@
+# Extra files added by the v3 patch set (copied directly to out/ and verified by sha256).
+# Destination paths without a leading / are relative to site-packages; paths with a leading / are absolute container mount targets.
+# name  dest  sha256
+dsv41_densew4.py  vllm/model_executor/kernels/linear/mxfp8/dsv41_densew4.py  65b20aadefc85051b68fb30f00f8afe21a41cc74f4838582c033151ea213e837
+ext_cost_9_c12.json  /dsp/ext_cost_9_c12.json  5f3ae44c85f2471d081180d6fb9ed47fc464e6ca68ad8242bfae4dfe82d6433e

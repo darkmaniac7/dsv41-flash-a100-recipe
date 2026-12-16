@@ -1,0 +1,103 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/worker/gpu/spec_decode/dspark/markov_argmax.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds CUDA L2-streaming markov_gemv_blockmax dispatch for B=1 when VLLM_DSV41_MARKOV_CUDA=1.
+sha256 of the original file:     d78a278f96e2459a85b4addb91610ba1f34457a279310038fce382c059212dc8
+sha256 of the file after patch:  a553f5c2a1e1fb62dbdefc05509fc65806911cb3c4e9efa8347b992b5d931df8
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/markov_argmax.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/markov_argmax.py
+@@ -399,6 +399,27 @@
+         self.part = torch.empty(
+             (max_num_reqs, self.nblk), dtype=torch.int64, device=device
+         )
++        self._cuda_markov = None
++        self._cuda_nblk = int(os.environ.get("VLLM_DSV41_MARKOV_NBLK", "512"))
++        self._cuda_part = None
++        if (
++            os.environ.get("VLLM_DSV41_MARKOV_CUDA", "0") == "1"
++            and self.rank_dim == 256
++            and operands.w1.dtype == torch.bfloat16
++            and operands.w2.dtype == torch.bfloat16
++        ):
++            from vllm.model_executor.kernels.linear.mxfp8 import dsv41_dense_mxfp8
++
++            kops = dsv41_dense_mxfp8._kopt_ops()
++            if kops is not None and hasattr(kops, "markov_gemv_blockmax"):
++                self._cuda_markov = kops.markov_gemv_blockmax
++                self._cuda_part = torch.empty(
++                    (1, self._cuda_nblk), dtype=torch.int64, device=device
++                )
++                logger.info_once(
++                    "DSpark: using L2-streaming CUDA markov_gemv_blockmax for B=1 (nblk=%d).",
++                    self._cuda_nblk,
++                )
+         self.pair = torch.empty(
+             (max_num_reqs, 2 * operands.tp_size), dtype=torch.float32, device=device
+         )
+@@ -464,8 +485,26 @@
+         )
+         block_b = 16 if num_reqs <= 16 else (32 if num_reqs <= 32 else 64)
+         n_steps = self.n_spec if num_steps is None else min(int(num_steps), self.n_spec)
++        use_cuda_markov = (
++            self._cuda_markov is not None
++            and self._cuda_part is not None
++            and num_reqs == 1
++            and base_logits.dtype == torch.bfloat16
++        )
++        active_part = self._cuda_part if use_cuda_markov else part
++        active_nblk = self._cuda_nblk if use_cuda_markov else self.nblk
+         for step in range(n_steps):
+-            if use_tc:
++            if use_cuda_markov:
++                self._cuda_markov(
++                    prev,
++                    op.w1,
++                    op.w2,
++                    base_logits,
++                    active_part,
++                    step,
++                    op.num_valid,
++                )
++            elif use_tc:
+                 _markov_gemm_blockmax_tc[(self.nblk,)](
+                     prev,
+                     op.w1,
+@@ -505,11 +544,11 @@
+                 )
+             if self._symm_exchange is not None:
+                 self._symm_exchange.step(
+-                    part,
++                    active_part,
+                     self.d2t,
+                     prev,
+                     draft_tokens,
+-                    self.nblk,
++                    active_nblk,
+                     op.vocab_start,
+                     step,
+                     self.draft_limit,
+@@ -518,14 +557,14 @@
+                 )
+                 continue
+             _markov_reduce_scatter[(num_reqs,)](
+-                part,
++                active_part,
+                 pair,
+                 pair.stride(0),
+-                self.nblk,
++                active_nblk,
+                 op.vocab_start,
+                 op.tp_rank,
+                 op.tp_size,
+-                BLOCK_K=triton.next_power_of_2(self.nblk),
++                BLOCK_K=triton.next_power_of_2(active_nblk),
+                 BLOCK_L=triton.next_power_of_2(2 * op.tp_size),
+             )
+             # Sum of exact zeros: lane 2r holds rank r's value and lane 2r+1

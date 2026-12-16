@@ -1,0 +1,46 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/config/vllm.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Accepts num_speculative_tokens 6..VLLM_DSV41_EXT_K and subwidth graph configuration.
+sha256 of the original file:     d2d02052b5d5e86a951230cca9e6b8fff44c955a05e56c3dad099c5c23b3deae
+sha256 of the file after patch:  46207a2607711e189572b76bcbb9f676b9f9649caacca9686f92b93f98aab9d8
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -792,6 +792,21 @@
+         speculative_config = self.speculative_config
+         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
+         if (
++            os.environ.get("VLLM_DSV41_DYN_DRAFT_BLOCK", "0") == "1"
++            and speculative_config is not None
++            and speculative_config.method == "dspark"
++            and num_new_sampled_tokens > 0
++        ):
++            base_k = int(os.environ.get("VLLM_DSV41_DYN_DRAFT_BASE_K", "7") or 7)
++            ext_max_conc = max(
++                1, int(os.environ.get("VLLM_DSV41_EXT_MAX_CONC", "2") or 2)
++            )
++            if 0 < base_k < self.num_speculative_tokens:
++                return {
++                    base_k + num_new_sampled_tokens: max_num_seqs,
++                    decode_query_len: min(ext_max_conc, max_num_seqs),
++                }
++        if (
+             speculative_config is None
+             or not speculative_config.uses_dynamic_speculative_decoding()
+             or num_new_sampled_tokens <= 0
+@@ -3519,7 +3534,7 @@
+             )
+             if (
+                 not current_platform.is_device_capability_family(80)
+-                or spec_config.num_speculative_tokens != 5
++                or spec_config.num_speculative_tokens not in (5, *range(6, 1 + int(os.environ.get("VLLM_DSV41_EXT_K", "5") or 5)))  # F4: K>5 only with VLLM_DSV41_EXT_K
+                 or spec_config.draft_sample_method != "greedy"
+                 or not valid_pp_tp_dcp
+                 or (

@@ -1,0 +1,476 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/attention/backends/mla/sparse_swa.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds F4 prefix-causal draft masking and fused Triton SWA decode metadata when VLLM_DSV41_SWA_META_FUSED=1.
+sha256 of the original file:     a05cec95b792cea9c25b45fd7f236092b1349163e4f2920c42326c203b59335b
+sha256 of the file after patch:  3ab622b5b7d4d3624e6e10b55dd3ac85743bd2e7b87586dc689353e0cf4ee68a
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/attention/backends/mla/sparse_swa.py
++++ b/vllm/v1/attention/backends/mla/sparse_swa.py
+@@ -21,6 +21,180 @@
+ from vllm.platforms import current_platform
+ from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
+ from vllm.triton_utils import tl, triton
++
++import os as _dd_os
++
++# F4: VLLM_DSPARK_CAUSAL_PREFIX=P (>0) makes the DSpark draft block "prefix-causal": the first P block
++# queries (anchor + P-1 noise) attend to the context window plus block tokens 0..P-1 only, i.e. exactly what a
++# width-P drafter sees, while queries P..N-1 still see the whole block. With P = the trained block width (5), a
++# wider draft block (N = 6/7) keeps drafts 1..P equal to the width-P drafts. 0 (default) = stock behaviour.
++_DSPARK_CAUSAL_PREFIX = tl.constexpr(int(_dd_os.environ.get("VLLM_DSPARK_CAUSAL_PREFIX", "0") or 0))
++_SWA_META_FUSED = _dd_os.environ.get("VLLM_DSV41_SWA_META_FUSED", "0") == "1"
++
++
++@triton.jit(
++    do_not_specialize=[
++        "swa_indices_stride",
++        "block_table_stride",
++        "num_tokens",
++        "max_decode_tokens",
++    ]
++)
++def _compute_swa_decode_fused_kernel(
++    swa_indices_ptr,
++    swa_indices_stride,
++    swa_lens_ptr,
++    slot_mapping_ptr,
++    window_size,
++    index_width,
++    query_start_loc_ptr,
++    seq_lens_ptr,
++    token_to_req_indices_ptr,
++    is_valid_token_ptr,
++    block_table_ptr,
++    block_table_stride,
++    block_size,
++    replay_start_ptr,
++    num_tokens,
++    max_decode_tokens,
++    TRITON_BLOCK_SIZE: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    if pid == 0:
++        for z in range(num_tokens, max_decode_tokens, TRITON_BLOCK_SIZE):
++            zoff = z + tl.arange(0, TRITON_BLOCK_SIZE)
++            tl.store(swa_lens_ptr + zoff, 0, mask=zoff < max_decode_tokens)
++    slot = tl.load(slot_mapping_ptr + pid)
++    is_valid = slot >= 0
++    tl.store(is_valid_token_ptr + pid, is_valid)
++    if not is_valid:
++        tl.store(swa_lens_ptr + pid, 0)
++        for i in range(0, index_width, TRITON_BLOCK_SIZE):
++            offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
++            tl.store(
++                swa_indices_ptr + pid * swa_indices_stride + offset,
++                -1,
++                mask=offset < index_width,
++            )
++        return
++    req_idx = tl.load(token_to_req_indices_ptr + pid)
++    query_start = tl.load(query_start_loc_ptr + req_idx)
++    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
++    query_len = query_end - query_start
++    seq_len = tl.load(seq_lens_ptr + req_idx)
++    prefix_len = seq_len - query_len
++    pos = prefix_len + pid - query_start
++    start_pos = tl.maximum(pos - (window_size - 1), 0)
++    start_pos = tl.maximum(start_pos, tl.load(replay_start_ptr + req_idx))
++    end_pos = pos + 1
++    swa_len = end_pos - start_pos
++    tl.store(swa_lens_ptr + pid, swa_len)
++    for i in range(0, index_width, TRITON_BLOCK_SIZE):
++        offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
++        pos_offset = start_pos + offset
++        block_indices = pos_offset // block_size
++        block_numbers = tl.load(
++            block_table_ptr + req_idx * block_table_stride + block_indices,
++            mask=pos_offset < end_pos,
++        )
++        block_offsets = pos_offset % block_size
++        slot_ids = block_numbers * block_size + block_offsets
++        slot_ids = tl.where(offset < swa_len, slot_ids, -1)
++        tl.store(
++            swa_indices_ptr + pid * swa_indices_stride + offset,
++            slot_ids,
++            mask=offset < index_width,
++        )
++
++
++@triton.jit(
++    do_not_specialize=[
++        "swa_indices_stride",
++        "block_table_stride",
++        "num_reqs",
++        "num_tokens",
++        "max_decode_tokens",
++    ]
++)
++def _compute_dspark_noncausal_fused_kernel(
++    swa_indices_ptr,
++    swa_indices_stride,
++    swa_lens_ptr,
++    slot_mapping_ptr,
++    window_size,
++    index_width,
++    query_start_loc_ptr,
++    seq_lens_ptr,
++    token_to_req_indices_ptr,
++    is_valid_token_ptr,
++    block_table_ptr,
++    block_table_stride,
++    block_size,
++    num_reqs,
++    num_tokens,
++    max_decode_tokens,
++    DO_ZERO_TAIL: tl.constexpr,
++    DO_REQ_MAP: tl.constexpr,
++    TRITON_BLOCK_SIZE: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    if DO_ZERO_TAIL and pid == 0:
++        for z in range(num_tokens, max_decode_tokens, TRITON_BLOCK_SIZE):
++            zoff = z + tl.arange(0, TRITON_BLOCK_SIZE)
++            tl.store(swa_lens_ptr + zoff, 0, mask=zoff < max_decode_tokens)
++    if DO_REQ_MAP:
++        req_v = _token_request(
++            query_start_loc_ptr, tl.full((1,), pid, tl.int32), num_reqs
++        )
++        req_idx = tl.sum(req_v, 0)
++        tl.store(token_to_req_indices_ptr + pid, req_idx)
++    else:
++        req_idx = tl.load(token_to_req_indices_ptr + pid)
++    slot = tl.load(slot_mapping_ptr + pid)
++    is_valid = slot >= 0
++    tl.store(is_valid_token_ptr + pid, is_valid)
++    if not is_valid:
++        tl.store(swa_lens_ptr + pid, 0)
++        for i in range(0, index_width, TRITON_BLOCK_SIZE):
++            offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
++            tl.store(
++                swa_indices_ptr + pid * swa_indices_stride + offset,
++                -1,
++                mask=offset < index_width,
++            )
++        return
++    query_start = tl.load(query_start_loc_ptr + req_idx)
++    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
++    query_len = query_end - query_start
++    seq_len = tl.load(seq_lens_ptr + req_idx)
++    prefix_len = seq_len - query_len
++    start_pos = tl.maximum(prefix_len - window_size, 0)
++    end_pos = seq_len
++    if _DSPARK_CAUSAL_PREFIX > 0:
++        rel = pid - query_start
++        end_pos = tl.where(
++            rel < _DSPARK_CAUSAL_PREFIX,
++            tl.minimum(prefix_len + _DSPARK_CAUSAL_PREFIX, seq_len),
++            seq_len,
++        )
++    swa_len = end_pos - start_pos
++    tl.store(swa_lens_ptr + pid, swa_len)
++    for i in range(0, index_width, TRITON_BLOCK_SIZE):
++        offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
++        pos_offset = start_pos + offset
++        block_indices = pos_offset // block_size
++        block_numbers = tl.load(
++            block_table_ptr + req_idx * block_table_stride + block_indices,
++            mask=pos_offset < end_pos,
++        )
++        block_offsets = pos_offset % block_size
++        slot_ids = block_numbers * block_size + block_offsets
++        slot_ids = tl.where(offset < swa_len, slot_ids, -1)
++        tl.store(
++            swa_indices_ptr + pid * swa_indices_stride + offset,
++            slot_ids,
++            mask=offset < index_width,
++        )
+ from vllm.utils.math_utils import cdiv, next_power_of_2
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+@@ -35,7 +209,7 @@
+ )
+ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+ from vllm.v1.attention.ops.flashmla import FlashMLASchedMeta, get_mla_metadata
+-from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
++from vllm.v1.attention.ops.metadata import _token_request, compute_token_to_req_indices
+ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+ from vllm.v1.kv_cache_interface import (
+     KVCacheLayerConfig,
+@@ -626,7 +800,6 @@
+         )
+ 
+         is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
+-        torch.ge(slot_mapping, 0, out=is_valid_token)
+         if replay_start is None:
+             # Graph captures build without it; their dummy batches replay nothing.
+             replay_start = self.no_replay_start
+@@ -636,8 +809,17 @@
+             self.noncausal_index_width if non_causal else self.window_size
+         )
+         decode_swa_indices = self.decode_swa_indices
++        _use_fused_dec = (
++            _SWA_META_FUSED
++            and num_decode_tokens > 0
++            and num_prefill_tokens == 0
++            and slot_mapping.shape[0] == num_decode_tokens
++        )
++        if not _use_fused_dec:
++            torch.ge(slot_mapping, 0, out=is_valid_token)
+         if num_decode_tokens > 0:
+-            self.decode_swa_lens[num_decode_tokens:] = 0
++            if not _use_fused_dec:
++                self.decode_swa_lens[num_decode_tokens:] = 0
+             if non_causal:
+                 assert self.is_dspark, (
+                     "Non-causal DeepseekV4 SWA is only supported for the DSpark "
+@@ -652,40 +834,84 @@
+                         device=self.device,
+                     )
+                 decode_swa_indices = self.decode_swa_indices_noncausal
+-                # No replay_start: decode rows sit above the hit, so a
+-                # request's replayed window never reaches them.
+-                _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
+-                    decode_swa_indices,
+-                    self.decode_swa_lens,
+-                    self.window_size,
+-                    self.noncausal_index_width,
+-                    query_start_loc,
+-                    seq_lens,
+-                    token_to_req_indices,
+-                    is_valid_token,
+-                    block_table,
+-                    self.block_size,
+-                    num_tokens=num_decode_tokens,
+-                    token_offset=0,
+-                )
++                if _use_fused_dec:
++                    _compute_dspark_noncausal_fused_kernel[(num_decode_tokens,)](
++                        decode_swa_indices,
++                        decode_swa_indices.stride(0),
++                        self.decode_swa_lens,
++                        slot_mapping,
++                        self.window_size,
++                        self.noncausal_index_width,
++                        query_start_loc,
++                        seq_lens,
++                        token_to_req_indices,
++                        is_valid_token,
++                        block_table,
++                        block_table.stride(0),
++                        self.block_size,
++                        query_start_loc.shape[0] - 1,
++                        num_decode_tokens,
++                        self.decode_swa_lens.shape[0],
++                        DO_ZERO_TAIL=True,
++                        DO_REQ_MAP=False,
++                        TRITON_BLOCK_SIZE=1024,
++                    )
++                else:
++                    # No replay_start: decode rows sit above the hit, so a
++                    # request's replayed window never reaches them.
++                    _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
++                        decode_swa_indices,
++                        self.decode_swa_lens,
++                        self.window_size,
++                        self.noncausal_index_width,
++                        query_start_loc,
++                        seq_lens,
++                        token_to_req_indices,
++                        is_valid_token,
++                        block_table,
++                        self.block_size,
++                        num_tokens=num_decode_tokens,
++                        token_offset=0,
++                    )
+             else:
+-                _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
+-                    decode_swa_indices,
+-                    self.decode_swa_lens,
+-                    self.window_size,
+-                    decode_swa_indices.shape[-1],
+-                    self.decode_swa_lens,  # unused (HAS_IMAGE=False)
+-                    self.decode_swa_lens,  # unused (HAS_IMAGE=False)
+-                    query_start_loc,
+-                    seq_lens,
+-                    token_to_req_indices,
+-                    is_valid_token,
+-                    block_table,
+-                    self.block_size,
+-                    replay_start,
+-                    num_tokens=num_decode_tokens,
+-                    token_offset=0,
+-                )
++                if _use_fused_dec:
++                    _compute_swa_decode_fused_kernel[(num_decode_tokens,)](
++                        decode_swa_indices,
++                        decode_swa_indices.stride(0),
++                        self.decode_swa_lens,
++                        slot_mapping,
++                        self.window_size,
++                        decode_swa_indices.shape[-1],
++                        query_start_loc,
++                        seq_lens,
++                        token_to_req_indices,
++                        is_valid_token,
++                        block_table,
++                        block_table.stride(0),
++                        self.block_size,
++                        replay_start,
++                        num_decode_tokens,
++                        self.decode_swa_lens.shape[0],
++                        TRITON_BLOCK_SIZE=1024,
++                    )
++                else:
++                    _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
++                        decode_swa_indices,
++                        self.decode_swa_lens,
++                        self.window_size,
++                        decode_swa_indices.shape[-1],
++                        self.decode_swa_lens,  # unused (HAS_IMAGE=False)
++                        self.decode_swa_lens,  # unused (HAS_IMAGE=False)
++                        query_start_loc,
++                        seq_lens,
++                        token_to_req_indices,
++                        is_valid_token,
++                        block_table,
++                        self.block_size,
++                        replay_start,
++                        num_tokens=num_decode_tokens,
++                        token_offset=0,
++                    )
+ 
+         # Vision variant: per-token in-image visibility for prefill tokens.
+         # Decode tokens are always past the image spans (spans are prefilled
+@@ -856,26 +1082,22 @@
+         assert metadata.decode_swa_lens is not None
+         assert metadata.replay_start is not None
+ 
+-        # Recompute the validity mask and token->request map from the device
+-        # buffers. Their padding differs from the dummy batch the graph was
+-        # captured with.
+-        torch.ge(metadata.slot_mapping, 0, out=metadata.is_valid_token)
+-        compute_token_to_req_indices(
+-            metadata.query_start_loc,
+-            metadata.token_to_req_indices,
+-            num_tokens,
+-            num_tokens,
+-        )
+-
+         # build() points non-causal (DSpark draft) metadata at its own buffer.
+         noncausal = self.decode_swa_indices_noncausal
+-        if (
++        is_noncausal = (
+             noncausal is not None
+             and metadata.decode_swa_indices.data_ptr() == noncausal.data_ptr()
++        )
++        if (
++            _SWA_META_FUSED
++            and is_noncausal
++            and metadata.slot_mapping.shape[0] == num_tokens
+         ):
+-            _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
++            _compute_dspark_noncausal_fused_kernel[(num_tokens,)](
+                 metadata.decode_swa_indices,
++                metadata.decode_swa_indices.stride(0),
+                 metadata.decode_swa_lens,
++                metadata.slot_mapping,
+                 self.window_size,
+                 self.noncausal_index_width,
+                 metadata.query_start_loc,
+@@ -883,28 +1105,59 @@
+                 metadata.token_to_req_indices,
+                 metadata.is_valid_token,
+                 metadata.block_table,
++                metadata.block_table.stride(0),
+                 self.block_size,
+-                num_tokens=num_tokens,
+-                token_offset=0,
++                metadata.query_start_loc.shape[0] - 1,
++                num_tokens,
++                metadata.decode_swa_lens.shape[0],
++                DO_ZERO_TAIL=False,
++                DO_REQ_MAP=True,
++                TRITON_BLOCK_SIZE=1024,
+             )
+         else:
+-            _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
+-                metadata.decode_swa_indices,
+-                metadata.decode_swa_lens,
+-                metadata.decode_swa_indices.shape[-1],
+-                metadata.decode_swa_indices.shape[-1],
+-                metadata.decode_swa_lens,  # unused (HAS_IMAGE=False)
+-                metadata.decode_swa_lens,  # unused (HAS_IMAGE=False)
++            # Recompute the validity mask and token->request map from the device
++            # buffers. Their padding differs from the dummy batch the graph was
++            # captured with.
++            torch.ge(metadata.slot_mapping, 0, out=metadata.is_valid_token)
++            compute_token_to_req_indices(
+                 metadata.query_start_loc,
+-                metadata.seq_lens,
+                 metadata.token_to_req_indices,
+-                metadata.is_valid_token,
+-                metadata.block_table,
+-                self.block_size,
+-                metadata.replay_start,
+-                num_tokens=metadata.num_decode_tokens,
+-                token_offset=0,
++                num_tokens,
++                num_tokens,
+             )
++            if is_noncausal:
++                _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
++                    metadata.decode_swa_indices,
++                    metadata.decode_swa_lens,
++                    self.window_size,
++                    self.noncausal_index_width,
++                    metadata.query_start_loc,
++                    metadata.seq_lens,
++                    metadata.token_to_req_indices,
++                    metadata.is_valid_token,
++                    metadata.block_table,
++                    self.block_size,
++                    num_tokens=num_tokens,
++                    token_offset=0,
++                )
++            else:
++                _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
++                    metadata.decode_swa_indices,
++                    metadata.decode_swa_lens,
++                    metadata.decode_swa_indices.shape[-1],
++                    metadata.decode_swa_indices.shape[-1],
++                    metadata.decode_swa_lens,  # unused (HAS_IMAGE=False)
++                    metadata.decode_swa_lens,  # unused (HAS_IMAGE=False)
++                    metadata.query_start_loc,
++                    metadata.seq_lens,
++                    metadata.token_to_req_indices,
++                    metadata.is_valid_token,
++                    metadata.block_table,
++                    self.block_size,
++                    metadata.replay_start,
++                    num_tokens=metadata.num_decode_tokens,
++                    token_offset=0,
++                )
+         tile_sched = self.build_tile_scheduler(metadata.num_decode_tokens)
+         metadata.tile_sched_swaonly = tile_sched[_LAYER_TYPE_SWAONLY]
+         metadata.tile_sched_c4a = tile_sched[_LAYER_TYPE_C4A]
+@@ -1302,6 +1555,13 @@
+         # Block-anchored window (shared by every token in the block) + full block.
+         start_pos = tl.maximum(prefix_len - window_size, 0)
+         end_pos = seq_len
++        if _DSPARK_CAUSAL_PREFIX > 0:
++            rel = token_idx - query_start
++            end_pos = tl.where(
++                rel < _DSPARK_CAUSAL_PREFIX,
++                tl.minimum(prefix_len + _DSPARK_CAUSAL_PREFIX, seq_len),
++                seq_len,
++            )
+ 
+         swa_len = end_pos - start_pos
+         tl.store(swa_lens_ptr + pid, swa_len)

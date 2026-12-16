@@ -1,0 +1,41 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/attention/ops/dsv41_thin_woa.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds optional dsv41_densew4 dispatch hook (off by default).
+sha256 of the original file:     b468cfc4c245f11d9d0bac827552393e04a1fdeedcae8f73a1c084f75d75871f
+sha256 of the file after patch:  74410d97d10942cc9b8d3d1474494474db2dffb4fd85520f2da373a171ee21a8
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/attention/ops/dsv41_thin_woa.py
++++ b/vllm/v1/attention/ops/dsv41_thin_woa.py
+@@ -326,6 +326,12 @@
+             _alloc_woa_marlin_sent(dev, aux, n_local_groups)
+     except Exception:
+         pass
++    try:
++        from vllm.model_executor.kernels.linear.mxfp8 import dsv41_densew4
++
++        dsv41_densew4.prepare_woa_layer(wo_a_layer, n_local_groups)
++    except Exception:
++        pass
+     return True
+ 
+ 
+@@ -335,6 +341,12 @@
+     m, g, k = x.shape
+     if m == 0:
+         return torch.empty((0, g, 1024), device=x.device, dtype=x.dtype)
++    from vllm.model_executor.kernels.linear.mxfp8 import dsv41_densew4
++
++    if dsv41_densew4.dense_w4_enabled():
++        dw4_out = dsv41_densew4.try_apply_woa(x, w_marlin, s_marlin)
++        if dw4_out is not None:
++            return dw4_out
+     from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import _ops_r2
+ 
+     r2 = _ops_r2()

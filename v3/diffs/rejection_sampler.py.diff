@@ -1,0 +1,41 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Handles masked confidence-gated tail draft positions in rejection sampling.
+sha256 of the original file:     4899ab18e2e8dc8182d244c83d02854d631fcb81c33382d3b2e905e43b190ab1
+sha256 of the file after patch:  aae77d0b42bd4ea9506c9a0f99fdb29cba02a2ea7946c0640a06b9496b1644dd
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -146,9 +146,25 @@
+         num_logits,
+         BLOCK_SIZE=BLOCK_SIZE,
+     )
++    gate = _ACTIVE_CONF_MASK_GATE
++    if (
++        gate is not None
++        and gate.mask_active
++        and draft_sampled.shape[0] == expanded_local_pos.shape[0]
++    ):
++        dead = expanded_local_pos > gate.live_req[expanded_idx_mapping, gate.mask_k_sched]
++        draft_sampled.masked_fill_(dead, -1)
+     return draft_sampled, pos
+ 
+ 
++_ACTIVE_CONF_MASK_GATE = None
++
++
++def set_active_conf_mask_gate(gate) -> None:
++    global _ACTIVE_CONF_MASK_GATE
++    _ACTIVE_CONF_MASK_GATE = gate
++
++
+ class RejectionSampler:
+     def __init__(
+         self,

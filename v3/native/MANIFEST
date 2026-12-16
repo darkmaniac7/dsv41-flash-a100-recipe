@@ -1,0 +1,4 @@
+# Native SM80 CUDA extensions built from source by v3/native/build_native.sh.
+# name  dest  source
+_dsv41_kopt.so  /kopt/_dsv41_kopt.so  kopt_kernels.cu
+_dsv41_densew4.so  /dw4/_dsv41_densew4.so  densew4_v5.cu

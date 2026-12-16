@@ -1,0 +1,170 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/parser/deepseek_v4.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Adds DeepSeek-V4 tool-call parser recovery hooks when VLLM_DSV41_CHERRY_PARSER_RECOVERY=1.
+sha256 of the original file:     7d4700500e51589a967b642e5a471c0a7f15e6ad4f174436e6dd183e5911e23e
+sha256 of the file after patch:  bc441e98865df8f2daa72ececaa861019881a90ce18715244657252fa7d14836
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/parser/deepseek_v4.py
++++ b/vllm/parser/deepseek_v4.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ """DeepSeek V4 parser: `<think>`/`</think>`
+ reasoning plus DSML tool calls in a single state machine.
+ 
+@@ -19,6 +21,7 @@
+ from __future__ import annotations
+ 
+ import contextlib
++import os
+ import functools
+ import json
+ from typing import TYPE_CHECKING
+@@ -33,7 +36,7 @@
+     ParserState,
+     Transition,
+ )
+-from vllm.tool_parsers.utils import find_tool_properties
++from vllm.tool_parsers.utils import find_tool_name, find_tool_properties
+ 
+ if TYPE_CHECKING:
+     from vllm.tokenizers import TokenizerLike
+@@ -129,10 +132,19 @@
+         if open_param:
+             name, is_str, value, _ = open_param
+             if is_str == "true":
+-                params[name] = value
+-            else:
++                params.setdefault(name, value)
++            elif name not in params:
+                 with contextlib.suppress(json.JSONDecodeError, ValueError):
+                     params[name] = json.loads(value)
++    elif open_param := _match_open_param(
++        raw_args, last_end, partial_param_re, param_start
++    ):
++        name, is_str, value, _ = open_param
++        if name not in params:
++            if is_str != "true":
++                with contextlib.suppress(json.JSONDecodeError, ValueError):
++                    value = json.loads(value)
++            params[name] = value
+ 
+     return json.dumps(params, ensure_ascii=False)
+ 
+@@ -152,6 +164,7 @@
+     partial_param_re: re.Pattern = _PARTIAL_PARAM_RE,
+     param_start: str = DSML_PARAM_START,
+     param_close: str = DSML_PARAM_CLOSE,
++    extra_stop_tags: tuple[str, ...] = (),
+ ) -> ArgValueExtender | None:
+     # ``arg_structural_chars`` skips every delta without ``>``, so a long
+     # string value would wait for its closing tag. Extend the open trailing
+@@ -171,17 +184,20 @@
+     name, is_str, value, held_back = open_param
+     if name in names or held_back:
+         return None
++    if any(tag in value for tag in extra_stop_tags):
++        return None
+     streams = is_str == "true"
+     if not streams and not _cannot_start_json(value):
+         return None
+ 
+-    keep = max(len(param_start), len(param_close)) - 1
++    stop_tags = (param_start, param_close, *extra_stop_tags)
++    keep = max(len(tag) for tag in stop_tags) - 1
+     tail = raw_args[-keep:]
+ 
+     def extend(delta: str) -> str | None:
+         nonlocal tail
+         text = tail + delta
+-        if param_start in text or param_close in text:
++        if any(tag in text for tag in stop_tags):
+             return None
+         tail = text[-keep:]
+         if not streams:
+@@ -222,8 +238,16 @@
+     return args_json
+ 
+ 
+-@functools.cache
++def _cherry_parser_recovery_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_CHERRY_PARSER_RECOVERY", "0") == "1"
++
++
+ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
++    return _deepseek_v4_config_cached(thinking, _cherry_parser_recovery_enabled())
++
++
++@functools.cache
++def _deepseek_v4_config_cached(thinking: bool = False, recovery: bool = False) -> ParserEngineConfig:
+     return ParserEngineConfig(
+         name="deepseek_v4",
+         initial_state=ParserState.REASONING if thinking else ParserState.CONTENT,
+@@ -277,9 +301,25 @@
+                 ParserState.TOOL_NAME,
+                 (EventType.TOOL_CALL_START,),
+             ),
++            **(
++                {
++                    (ParserState.TOOL_PREAMBLE, "TOOL_END"): Transition(
++                        ParserState.CONTENT,
++                        (),
++                    ),
++                    (ParserState.REASONING, "INVOKE_PREFIX"): Transition(
++                        ParserState.TOOL_NAME,
++                        (EventType.REASONING_END, EventType.TOOL_CALL_START),
++                        provisional_tool_call=True,
++                    ),
++                }
++                if recovery
++                else {}
++            ),
+             (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
+                 ParserState.TOOL_NAME,
+                 (EventType.TOOL_CALL_START,),
++                provisional_tool_call=recovery,
+             ),
+             (ParserState.TOOL_NAME, "INVOKE_NAME_END"): Transition(
+                 ParserState.TOOL_ARGS,
+@@ -288,6 +328,7 @@
+             (ParserState.TOOL_ARGS, "INVOKE_END"): Transition(
+                 ParserState.TOOL_BETWEEN,
+                 (EventType.TOOL_CALL_END,),
++                commit_provisional_tool_call=recovery,
+             ),
+             (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
+                 ParserState.TOOL_BETWEEN,
+@@ -346,6 +387,22 @@
+             **kwargs,
+         )
+         self._arg_converter = self._convert_args
++        self._recovery_request_tools: list[Tool] = list(tools or [])
++        self._recovery_suppressed = False
++        self._engine.recovery_tool_name_validator = self._can_recover_tool_name
++
++    def _check_skip_tool_parsing(self, request) -> None:
++        super()._check_skip_tool_parsing(request)
++        self._recovery_request_tools = list(getattr(request, "tools", None) or [])
++        self._recovery_suppressed = getattr(request, "tool_choice", None) == "none"
++
++    def _can_recover_tool_name(self, name: str) -> bool:
++        return bool(
++            name
++            and self._recovery_request_tools
++            and not self._recovery_suppressed
++            and find_tool_name(self._recovery_request_tools, name)
++        )
+ 
+     def _convert_args(self, raw_args: str, partial: bool) -> str:
+         converter = self.parser_engine_config.arg_converter

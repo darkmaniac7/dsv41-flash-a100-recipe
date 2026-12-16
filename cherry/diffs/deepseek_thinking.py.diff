@@ -1,0 +1,54 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/entrypoints/openai/chat_completion/deepseek_thinking.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Validates thinking payload types with clean HTTP 400 errors when VLLM_DSV41_CHERRY_API_GUARDS=1.
+sha256 of the original file:     349ffbb91301e8bdddf7113c73f4820a7437773a1548562e153701c046123e3c
+sha256 of the file after patch:  d5513cdd5a989f80730ca1345d9d87089ac189ecf06b89b2319cca5a77094cb4
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/entrypoints/openai/chat_completion/deepseek_thinking.py
++++ b/vllm/entrypoints/openai/chat_completion/deepseek_thinking.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ """DeepSeek V4 / V4.1 request-level ``thinking`` switch (DeepSeek API format).
+ 
+ DeepSeek's API takes ``"thinking": {"type": "enabled" | "disabled"}`` at the
+@@ -16,6 +18,7 @@
+ ``enable_thinking`` wins.
+ """
+ 
++import os
+ from typing import Any
+ 
+ # V4: Vision-Exp checkpoints declare DeepseekV4ForCausalLM and resolve to
+@@ -26,6 +29,7 @@
+         "DeepseekV4ForCausalLM",
+         "DeepseekV4ForConditionalGeneration",
+         "DeepseekV41ForCausalLM",
++        "DeepseekV41VLForConditionalGeneration",
+     }
+ )
+ _TYPES = {"enabled": True, "disabled": False}
+@@ -49,7 +53,11 @@
+         return None
+     value = extra["thinking"]
+     kind = value.get("type") if isinstance(value, dict) else None
+-    if kind not in _TYPES:
++    if os.environ.get("VLLM_DSV41_CHERRY_API_GUARDS", "0") == "1":
++        _bad_kind = not isinstance(kind, str) or kind not in _TYPES
++    else:
++        _bad_kind = kind not in _TYPES
++    if _bad_kind:
+         return (
+             "'thinking' must be an object {\"type\": \"enabled\"} or "
+             f"{{\"type\": \"disabled\"}}; got {value!r}"

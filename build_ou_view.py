@@ -1,33 +1,52 @@
 #!/usr/bin/env python3
-"""Build the OpenUncensored (OU) model view of DeepSeek-V4.1-Flash-1214 for the SM80 engine.
+"""Build model views of DeepSeek-V4.1-Flash-1214 for the SM80 engine (OU overlay and/or S4b drafter overlay).
 
-The OU edit changes 62 FP8 matrices of the official checkpoint (attn.wo_b of layers 0-31 and
-ffn.shared_experts.w2 of layers 10-39). Instead of a second 476 GB checkpoint, the view is a directory of
-symlinks to the official files plus one overlay file (124 tensors: the 62 edited FP8 weights and their UE8M0
-block scales, under the official tensor names) and an index that maps those 124 names to the overlay.
+Instead of duplicating the 510 GB checkpoint, a view is a directory of symlinks to the base checkpoint plus one or
+two overlay safetensors files and a remapped model.safetensors.index.json:
 
-Two steps, both read-only on the official checkpoint:
+  - OpenUncensored (OU) overlay (overlay-ou.safetensors, 1.7 GB, 124 tensors): replaces 62 FP8 matrices
+    (attn.wo_b of layers 0-31 and ffn.shared_experts.w2 of layers 10-39) and their UE8M0 scales.
+  - S4b DSpark drafter overlay (overlay-s4b-drafter.safetensors, 7.85 GB, 2,386 tensors): replaces the mtp.0..2
+    DSpark drafter weights for unified K=5..9 speculative decoding with SPEC_PROFILE=v3.
 
-  overlay  (optional) recompute the overlay from the official checkpoint and OU's published edit.safetensors.
+Both overlays touch disjoint tensor sets and can be applied independently or together:
+  - Stock + OU overlay (SPEC_PROFILE=v3-stock):           pass --overlay
+  - Stock + OU + S4b drafter overlay (SPEC_PROFILE=v3):   pass --overlay and --drafter-overlay
+  - Stock (or full OU checkpoint) + S4b drafter overlay:  pass --drafter-overlay
+
+Two subcommands, both read-only on the base checkpoint:
+
+  overlay  (optional) recompute overlay-ou.safetensors from the official checkpoint and OU's edit.safetensors.
            For every edited matrix W (FP8 E4M3 weight with a [32,32]-block UE8M0 scale):
                W' = W - s * B B^T W       (B = OU's per-layer orthonormal basis [5120, k], s = OU's strength)
            applied in float64, then re-encoded to FP8 E4M3 with the original block scales (a scale is raised only
            where the block no longer fits) and unbiased stochastic rounding from a fixed per-tensor seed.
-           The result is deterministic; the sha256 is compared with the published overlay.
            Needs: numpy, ml_dtypes.
 
-  view     create the view directory: symlinks to every file of the official checkpoint, the overlay file,
-           and a model.safetensors.index.json that points the 124 overlay tensors to the overlay.
-           Checks the official source tensors, the overlay header and the overlay sha256 against
-           ou-index-delta.json. Needs only the Python standard library.
+  view     create the view directory: symlinks to the base checkpoint, the selected overlay file(s), and a
+           model.safetensors.index.json that maps the overlay tensors to their overlay file(s).
+           Verifies source tensors, overlay headers, and overlay sha256 against the index delta JSON(s).
+           Needs only the Python standard library.
 
 Examples:
-  # with the published overlay (downloaded from the Hugging Face overlay repo):
-  python3 build_ou_view.py view --base /models/DeepSeek-V4.1-Flash-1214 \
-      --overlay overlay-ou.safetensors --out /models/DeepSeek-V4.1-Flash-1214-OU
+  # Stock + OU + S4b drafter (recommended for SPEC_PROFILE=v3):
+  python3 build_ou_view.py view --base /srv/models/DeepSeek-V4.1-Flash-1214 \
+      --overlay /srv/models/ou-overlay/overlay-ou.safetensors \
+      --drafter-overlay /srv/models/ou-overlay/overlay-s4b-drafter.safetensors \
+      --out /srv/models/DeepSeek-V4.1-Flash-1214-OU-S4b
 
-  # or rebuild the overlay yourself from OU's edit file first:
-  python3 build_ou_view.py overlay --base /models/DeepSeek-V4.1-Flash-1214 \
+  # Stock + OU only (SPEC_PROFILE=v3-stock):
+  python3 build_ou_view.py view --base /srv/models/DeepSeek-V4.1-Flash-1214 \
+      --overlay /srv/models/ou-overlay/overlay-ou.safetensors \
+      --out /srv/models/DeepSeek-V4.1-Flash-1214-OU
+
+  # Official checkpoint (or full OU checkpoint) + S4b drafter only:
+  python3 build_ou_view.py view --base /srv/models/DeepSeek-V4.1-Flash-1214 \
+      --drafter-overlay /srv/models/ou-overlay/overlay-s4b-drafter.safetensors \
+      --out /srv/models/DeepSeek-V4.1-Flash-1214-S4b
+
+  # Rebuild overlay-ou.safetensors from OU's edit file:
+  python3 build_ou_view.py overlay --base /srv/models/DeepSeek-V4.1-Flash-1214 \
       --ou-edit edit.safetensors --out overlay-ou.safetensors
 """
 import argparse
@@ -42,6 +61,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DELTA = os.path.join(HERE, "ou-index-delta.json")
+DEFAULT_DRAFTER_DELTA = os.path.join(HERE, "s4b-index-delta.json")
 INDEX = "model.safetensors.index.json"
 SKIP_ENTRIES = {INDEX, ".cache", ".git", ".huggingface"}
 MODULES = ("attn.wo_b", "ffn.shared_experts.w2")
@@ -84,15 +104,30 @@ def natural_sort_key(path):
 
 
 def load_delta(path):
+    if not os.path.isfile(path):
+        raise SystemExit(f"delta file not found: {path}")
     with open(path) as f:
         d = json.load(f)
-    if d.get("format") != "ou-index-delta/1":
+    if d.get("format") not in ("ou-index-delta/1", "dsv41-index-delta/1"):
         raise SystemExit(f"{path}: unknown format {d.get('format')!r}")
     return d
 
 
-def check_sources(base, wm, delta, log=print):
-    """Every remapped tensor must exist in the official checkpoint, in the expected shard, with the expected bytes."""
+def resolve_delta(explicit, overlay_path, filename, fallback):
+    if explicit:
+        return explicit
+    sibling = os.path.join(os.path.dirname(os.path.abspath(overlay_path)), filename)
+    if os.path.isfile(sibling):
+        return sibling
+    if os.path.isfile(fallback):
+        return fallback
+    raise SystemExit(
+        f"could not find {filename} next to {overlay_path} or in {HERE}; pass the delta path explicitly"
+    )
+
+
+def check_sources(base, wm, delta, label="source check", log=print):
+    """Every remapped tensor must exist in the base checkpoint, in the expected shard, with the expected bytes."""
     hdrs, bad = {}, []
     for k, e in sorted(delta["remap"].items()):
         shard = wm.get(k)
@@ -113,7 +148,7 @@ def check_sources(base, wm, delta, log=print):
             log("  " + b)
         raise SystemExit(f"{len(bad)} source tensor(s) do not match; is --base the official {delta['base_model']} "
                          f"checkpoint (revision {delta['base_revision']})? --skip-source-check skips this.")
-    log(f"source check: {len(delta['remap'])} tensors match {delta['base_model']}@{delta['base_revision'][:8]}")
+    log(f"{label}: {len(delta['remap'])} tensors match {delta['base_model']}@{delta['base_revision'][:8]}")
 
 
 # ------------------------------------------------------------------------------------------------ overlay
@@ -211,7 +246,7 @@ def edit_matrix(wbytes, wm, sbytes, sm, B, s, seed):
 
 
 def cmd_overlay(a):
-    delta = load_delta(a.delta)
+    delta = load_delta(a.delta or DEFAULT_DELTA)
     wm = json.load(open(os.path.join(a.base, INDEX)))["weight_map"]
     if not a.skip_source_check:
         check_sources(a.base, wm, delta)
@@ -277,71 +312,118 @@ def link(dst, target):
     os.symlink(target, dst)
 
 
-def cmd_view(a):
-    delta = load_delta(a.delta)
-    base = os.path.abspath(a.base)
-    out = os.path.abspath(a.out)
-    if out == base:
-        raise SystemExit("--out must not be the official checkpoint directory")
-    idx = json.load(open(os.path.join(base, INDEX)))
-    wm = idx["weight_map"]
+def verify_overlay(kind, ovl_path, delta, base, wm, allow_different, skip_source_check):
     ovl_name = delta["overlay_file"]
-
-    # overlay file: header, dtypes, shapes, checksum
-    ohdr, _, _ = st_header(a.overlay)
+    ohdr, _, _ = st_header(ovl_path)
     if sorted(ohdr) != sorted(delta["remap"]):
-        raise SystemExit(f"{a.overlay}: holds {len(ohdr)} tensors, not the {len(delta['remap'])} expected ones")
+        raise SystemExit(f"{ovl_path}: holds {len(ohdr)} tensors, not the {len(delta['remap'])} expected ones")
     for k, m in ohdr.items():
         e = delta["remap"][k]
         if (m["dtype"], m["shape"]) != (e["dtype"], e["shape"]):
-            raise SystemExit(f"{a.overlay}: {k} is {m['dtype']} {m['shape']}, expected {e['dtype']} {e['shape']}")
-    got = sha256_file(a.overlay)
+            raise SystemExit(f"{ovl_path}: {k} is {m['dtype']} {m['shape']}, expected {e['dtype']} {e['shape']}")
+    got = sha256_file(ovl_path)
     if got != delta["overlay_sha256"]:
-        msg = f"{a.overlay}: sha256 {got} differs from the published overlay {delta['overlay_sha256']}"
-        if not a.allow_different:
+        msg = f"{ovl_path}: sha256 {got} differs from the published {kind} overlay {delta['overlay_sha256']}"
+        if not allow_different:
             raise SystemExit(msg + " (--allow-different uses it anyway)")
         print("WARNING: " + msg)
     else:
-        print(f"overlay: {len(ohdr)} tensors, sha256 matches the published overlay")
-    if not a.skip_source_check:
-        check_sources(base, wm, delta)
+        print(f"{kind} overlay: {len(ohdr)} tensors, sha256 matches the published overlay")
+    if not skip_source_check:
+        check_sources(base, wm, delta, label=f"{kind} source check")
+    return ovl_name, got, len(ohdr)
 
-    # The engine reads every file listed in the index in natural-sort order and the last copy of a tensor wins,
-    # so the overlay must sort after all checkpoint shards.
-    shards = sorted(set(wm.values()))
-    order = sorted(shards + [ovl_name], key=natural_sort_key)
-    if order[-1] != ovl_name:
-        raise SystemExit(f"{ovl_name} would load before {order[-1]}; the originals would win")
+
+def cmd_view(a):
+    if not a.overlay and not a.drafter_overlay:
+        raise SystemExit("pass --overlay (OU overlay), --drafter-overlay (S4b drafter overlay), or both")
+    base = os.path.abspath(a.base)
+    out = os.path.abspath(a.out)
+    if out == base:
+        raise SystemExit("--out must not be the base checkpoint directory")
+    idx = json.load(open(os.path.join(base, INDEX)))
+    wm = idx["weight_map"]
+    base_shards = sorted(set(wm.values()))
+
+    overlays = []
+    if a.overlay:
+        dpath = resolve_delta(a.delta, a.overlay, "ou-index-delta.json", DEFAULT_DELTA)
+        delta = load_delta(dpath)
+        ovl_name, got, n_ten = verify_overlay("ou", a.overlay, delta, base, wm, a.allow_different, a.skip_source_check)
+        overlays.append(("ou", a.overlay, delta, ovl_name, got, n_ten))
+    if a.drafter_overlay:
+        dpath = resolve_delta(a.drafter_delta, a.drafter_overlay, "s4b-index-delta.json", DEFAULT_DRAFTER_DELTA)
+        delta = load_delta(dpath)
+        ovl_name, got, n_ten = verify_overlay(
+            "drafter", a.drafter_overlay, delta, base, wm, a.allow_different, a.skip_source_check
+        )
+        overlays.append(("drafter", a.drafter_overlay, delta, ovl_name, got, n_ten))
+
+    # Overlays must have distinct filenames, disjoint tensor sets, and sort after all base checkpoint shards.
+    seen_names, seen_keys = set(), set()
+    non_overlay_shards = [s for s in base_shards if not s.startswith("overlay-")]
+    for kind, _path, delta, ovl_name, _got, _n in overlays:
+        if ovl_name in seen_names:
+            raise SystemExit(f"duplicate overlay filename: {ovl_name}")
+        seen_names.add(ovl_name)
+        overlap = seen_keys.intersection(delta["remap"])
+        if overlap:
+            raise SystemExit(f"overlays overlap on {len(overlap)} tensor(s), e.g. {next(iter(overlap))}")
+        seen_keys.update(delta["remap"])
+        order = sorted(non_overlay_shards + [ovl_name], key=natural_sort_key)
+        if order[-1] != ovl_name:
+            raise SystemExit(f"{ovl_name} would load before {order[-1]}; the originals would win")
 
     os.makedirs(out, exist_ok=True)
+    referenced_base_overlays = {s for s in base_shards if s.startswith("overlay-") and s not in seen_names}
     n_links = 0
     for entry in sorted(os.listdir(base)):
-        if entry in SKIP_ENTRIES or entry.startswith("overlay-"):
+        if entry in SKIP_ENTRIES:
+            continue
+        if entry.startswith("overlay-") and entry not in referenced_base_overlays:
             continue
         src = os.path.realpath(os.path.join(base, entry))
         link(os.path.join(out, entry), os.path.relpath(src, out) if a.relative else src)
         n_links += 1
-    ovl_dst = os.path.join(out, ovl_name)
-    ovl_src = os.path.realpath(a.overlay)
-    if a.copy_overlay:
-        if os.path.lexists(ovl_dst):
-            os.unlink(ovl_dst)
-        with open(ovl_src, "rb") as fi, open(ovl_dst + ".part", "wb") as fo:
-            while True:
-                b = fi.read(16 << 20)
-                if not b:
-                    break
-                fo.write(b)
-        os.replace(ovl_dst + ".part", ovl_dst)
-    else:
-        link(ovl_dst, os.path.relpath(ovl_src, out) if a.relative else ovl_src)
 
     new_wm = dict(wm)
-    for k in delta["remap"]:
-        new_wm[k] = ovl_name
     meta = dict(idx.get("metadata") or {})
-    meta.update({"ou_overlay_file": ovl_name, "ou_overlay_sha256": got, "ou_overlay_tensors": str(len(ohdr)),
-                 "ou_edit": f"{delta['ou_edit']['repo']}@{delta['ou_edit']['revision'][:8]}/{delta['ou_edit']['file']}"})
+    remapped_total = 0
+    for kind, ovl_path, delta, ovl_name, got, n_ten in overlays:
+        ovl_dst = os.path.join(out, ovl_name)
+        ovl_src = os.path.realpath(ovl_path)
+        if a.copy_overlay:
+            if os.path.lexists(ovl_dst):
+                os.unlink(ovl_dst)
+            with open(ovl_src, "rb") as fi, open(ovl_dst + ".part", "wb") as fo:
+                while True:
+                    b = fi.read(16 << 20)
+                    if not b:
+                        break
+                    fo.write(b)
+            os.replace(ovl_dst + ".part", ovl_dst)
+        else:
+            link(ovl_dst, os.path.relpath(ovl_src, out) if a.relative else ovl_src)
+        for k in delta["remap"]:
+            new_wm[k] = ovl_name
+        remapped_total += len(delta["remap"])
+        if kind == "ou":
+            meta.update({
+                "ou_overlay_file": ovl_name,
+                "ou_overlay_sha256": got,
+                "ou_overlay_tensors": str(n_ten),
+            })
+            if "ou_edit" in delta:
+                meta["ou_edit"] = (
+                    f"{delta['ou_edit']['repo']}@{delta['ou_edit']['revision'][:8]}/{delta['ou_edit']['file']}"
+                )
+        else:
+            meta.update({
+                "drafter_overlay_file": ovl_name,
+                "drafter_overlay_sha256": got,
+                "drafter_overlay_tensors": str(n_ten),
+            })
+
     ip = os.path.join(out, INDEX)
     if os.path.lexists(ip):
         os.unlink(ip)
@@ -352,8 +434,9 @@ def cmd_view(a):
     broken = [f for f in set(new_wm.values()) if not os.path.isfile(os.path.join(out, f))]
     if broken:
         raise SystemExit(f"files missing in the view: {broken[:5]}")
-    print(f"view {out}: {n_links} links to the official checkpoint + {ovl_name}; "
-          f"{len(delta['remap'])} of {len(new_wm)} index entries point to the overlay")
+    ovl_list = " + ".join(x[3] for x in overlays)
+    print(f"view {out}: {n_links} links to base checkpoint + {ovl_list}; "
+          f"{remapped_total} of {len(new_wm)} index entries remapped")
     if not a.relative:
         roots = sorted({os.path.dirname(os.path.realpath(os.path.join(out, e))) for e in os.listdir(out)
                         if os.path.islink(os.path.join(out, e))})
@@ -361,7 +444,7 @@ def cmd_view(a):
         for r in roots:
             print("  " + r)
     print("Load with the engine's default safetensors loader (no multi-thread or shuffled loading), "
-          "which reads files in natural order so the overlay wins.")
+          "which reads files in natural order so the overlay(s) win.")
     return 0
 
 
@@ -369,22 +452,26 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    o = sub.add_parser("overlay", help="recompute the overlay from the official checkpoint and OU's edit.safetensors")
+    o = sub.add_parser("overlay", help="recompute overlay-ou.safetensors from the official checkpoint and OU edit")
     o.add_argument("--base", required=True, help="official DeepSeek-V4.1-Flash-1214 checkpoint directory")
     o.add_argument("--ou-edit", required=True, help="edit.safetensors from OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored")
     o.add_argument("--out", required=True, help="output file, e.g. overlay-ou.safetensors")
     o.add_argument("--seed", type=int, default=20261214, help="stochastic-rounding seed (the published overlay used the default)")
     o.add_argument("--allow-different", action="store_true", help="exit 0 even if the sha256 differs from the published overlay")
-    v = sub.add_parser("view", help="create the model view (symlinks + overlay + remapped index)")
-    v.add_argument("--base", required=True, help="official DeepSeek-V4.1-Flash-1214 checkpoint directory")
-    v.add_argument("--overlay", required=True, help="overlay-ou.safetensors (published, or from the overlay step)")
+    o.add_argument("--delta", default=DEFAULT_DELTA, help="ou-index-delta.json (default: next to this script)")
+    o.add_argument("--skip-source-check", action="store_true", help="do not verify the 124 source tensors (reads ~1.7 GB)")
+
+    v = sub.add_parser("view", help="create the model view (symlinks + overlay(s) + remapped index)")
+    v.add_argument("--base", required=True, help="base DeepSeek-V4.1-Flash-1214 checkpoint directory (official or full OU)")
+    v.add_argument("--overlay", default=None, help="overlay-ou.safetensors (optional if --drafter-overlay is given)")
+    v.add_argument("--delta", default=None, help="ou-index-delta.json (auto-detected next to --overlay or this script)")
+    v.add_argument("--drafter-overlay", default=None, help="overlay-s4b-drafter.safetensors (unified K=5..9 DSpark drafter)")
+    v.add_argument("--drafter-delta", default=None, help="s4b-index-delta.json (auto-detected next to --drafter-overlay or this script)")
     v.add_argument("--out", required=True, help="view directory to create")
     v.add_argument("--relative", action="store_true", help="relative links (mount base and view under one parent)")
-    v.add_argument("--copy-overlay", action="store_true", help="copy the overlay into the view instead of linking it")
+    v.add_argument("--copy-overlay", action="store_true", help="copy overlay file(s) into the view instead of linking")
     v.add_argument("--allow-different", action="store_true", help="accept an overlay whose sha256 differs from the published one")
-    for p in (o, v):
-        p.add_argument("--delta", default=DEFAULT_DELTA, help="ou-index-delta.json (default: next to this script)")
-        p.add_argument("--skip-source-check", action="store_true", help="do not verify the 124 source tensors (reads ~1.7 GB)")
+    v.add_argument("--skip-source-check", action="store_true", help="do not verify base checkpoint source tensors")
     a = ap.parse_args()
     return cmd_overlay(a) if a.cmd == "overlay" else cmd_view(a)
 

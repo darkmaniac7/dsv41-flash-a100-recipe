@@ -1,0 +1,479 @@
+v3 decode optimization stack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/model_executor/kernels/linear/mxfp8/dsv41_dense_mxfp8.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds _dsv41_kopt.so loader and lock-free S=1 TP4 M=17..64 decode-only ksplit_nobarrier GEMM configs.
+sha256 of the original file:     4a02d311a494ae43708f9272ce41162d451b91fe91a5409e0bf70fb2e6af8eb0
+sha256 of the file after patch:  01caf74e3da28a96bc50b43a0a8877326a3bc46f759d5d5881f51d27b224dada
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/model_executor/kernels/linear/mxfp8/dsv41_dense_mxfp8.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/dsv41_dense_mxfp8.py
+@@ -43,6 +43,76 @@
+     "/workspace/_dsv41_dense_mxfp8.so",
+ )
+ _loaded = False
++_kopt_loaded = False
++_kopt_mod = None
++
++
++def _kopt_ops():
++    global _kopt_loaded, _kopt_mod
++    if not _kopt_loaded:
++        _kopt_loaded = True
++        lib = os.environ.get("VLLM_DSV41_KOPT_LIB", "").strip()
++        if not lib and os.path.exists("/kopt/_dsv41_kopt.so"):
++            lib = "/kopt/_dsv41_kopt.so"
++        if lib and os.path.exists(lib):
++            torch.ops.load_library(lib)
++            _kopt_mod = torch.ops._dsv41_kopt
++    return _kopt_mod
++
++
++def qchain_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_QCHAIN_FUSED", "0") == "1"
++
++
++def qchain_rope_kv_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_QCHAIN_ROPE_KV", "0") == "1"
++
++
++def qchain_max_m() -> int:
++    return int(os.environ.get("VLLM_DSV41_QCHAIN_MAX_M", "8"))
++
++
++def woab_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_WOAB_FUSED", "0") == "1"
++
++
++def woab_max_m() -> int:
++    return int(os.environ.get("VLLM_DSV41_WOAB_MAX_M", "16"))
++
++
++# Optional TP=4 M=17..64 ksplit_nobarrier tables (VLLM_DSV41_DENSE_TP4_M64=1, default off).
++# Populated from Card 4 (110-SM A100) cold-L2 sweep (all lock-free S=1, strictly faster than shipped).
++_TP4_NOBAR_M24 = {
++    (1280, 8192): 31,    # wq_b: 13.05 -> 11.86us (-1.19us x 35L)
++    (2048, 5120): 39,    # wo_b: 12.70 -> 9.83us (-2.88us x 43L)
++    (576, 5120): 31,     # sh_w2: 9.22 -> 5.25us (-3.97us x 43L)
++    (1280, 12288): 32,   # wq_idx: 15.51 -> 13.51us (-2.00us x 8L, bit-exact)
++    (6144, 6400): 39,    # engram_wkv: 35.33 -> 25.57us (-9.76us x 2L)
++    (15360, 5120): 39,   # main_proj: 64.80 -> 48.67us (-16.12us)
++}
++_TP4_NOBAR_M32 = {
++    (1280, 8192): 41,    # wq_b: 15.02 -> 13.63us (-1.39us x 35L)
++    (2048, 5120): 49,    # wo_b: 14.68 -> 11.24us (-3.44us x 43L)
++    (576, 5120): 41,     # sh_w2: 9.10 -> 6.08us (-3.02us x 43L)
++    (1280, 12288): 42,   # wq_idx: 17.58 -> 15.77us (-1.82us x 8L, bit-exact)
++    (6144, 6400): 49,    # engram_wkv: 40.96 -> 29.68us (-11.28us x 2L)
++}
++_TP4_NOBAR_M48 = {
++    (1280, 8192): 61,    # wq_b: 17.24 -> 15.66us (-1.58us x 35L)
++    (2048, 5120): 61,    # wo_b: 17.24 -> 14.07us (-3.17us x 43L)
++    (576, 5120): 61,     # sh_w2: 11.22 -> 6.66us (-4.56us x 43L)
++    (1280, 12288): 62,   # wq_idx: 21.04 -> 18.26us (-2.78us x 8L, bit-exact)
++    (6144, 6400): 61,    # engram_wkv: 51.44 -> 36.23us (-15.21us x 2L)
++    (15360, 5120): 64,   # main_proj: 95.73 -> 73.81us (-21.92us)
++}
++_TP4_NOBAR_M64 = {
++    (2048, 5120): 81,    # wo_b: 22.60 -> 15.80us (-6.80us x 43L)
++    (576, 5120): 81,     # sh_w2: 11.74 -> 7.90us (-3.84us x 43L)
++    (1280, 12288): 82,   # wq_idx: 23.05 -> 20.45us (-2.60us x 8L)
++    (6144, 6400): 84,    # engram_wkv: 51.86 -> 40.82us (-11.04us x 2L)
++    (15360, 5120): 84,   # main_proj: 108.60 -> 81.10us (-27.50us)
++}
++_TP4_SW_CFGS = {}
+ 
+ # ---- M <= 8: stream-K (K, N) -> (cfg, ctas)
+ TUNED = {
+@@ -331,16 +401,28 @@
+             return ("streamk", cfg, ctas)
+         return None
+     if M <= 64 and os.environ.get("VLLM_DSV41_DENSE_KSPLIT_NOBAR", "0") == "1":
++        tp4_m64 = os.environ.get("VLLM_DSV41_DENSE_TP4_M64", "0") == "1" and (
++            os.environ.get("VLLM_DSV41_DENSE_TP4_M64_DECODE_ONLY", "1") != "1"
++            or torch.cuda.is_current_stream_capturing()
++        )
+         if M <= 16:
+             kn = KSPLIT_NOBAR_M16.get((K, N))
+         elif M <= 24:
+             kn = KSPLIT_NOBAR_M24.get((K, N))
++            if kn is None and tp4_m64:
++                kn = _TP4_NOBAR_M24.get((K, N))
+         elif M <= 32:
+             kn = KSPLIT_NOBAR_M32.get((K, N))
++            if kn is None and tp4_m64:
++                kn = _TP4_NOBAR_M32.get((K, N))
+         elif M <= 48:
+             kn = KSPLIT_NOBAR_M48.get((K, N))
++            if kn is None and tp4_m64:
++                kn = _TP4_NOBAR_M48.get((K, N))
+         else:
+             kn = KSPLIT_NOBAR_M64.get((K, N))
++            if kn is None and tp4_m64:
++                kn = _TP4_NOBAR_M64.get((K, N))
+         if kn is not None and _ksplit_nobar_fits(kn, N, sm_count):
+             return ("ksplit_nobar", kn, 0)
+     tab, kind = (_T.SPLITK_TIERS, "splitk") if M <= 64 else (_T.SPLITK_WIDE_TIERS, "splitk_wide")
+@@ -379,10 +461,22 @@
+                 _alloc_scratch_on_stream(dev, aux)
+         except Exception:
+             pass
++    try:
++        from . import dsv41_densew4
++
++        dsv41_densew4.prepare_dense_layer(layer)
++    except Exception:
++        pass
+ 
+ 
+ def try_apply(x: torch.Tensor, layer, size_n: int, size_k: int, bias):
+     """Returns the output or None (caller falls back to Marlin)."""
++    if getattr(layer, "_dw4_entry", None) is not None or getattr(layer, "_dw4_pending", None) is not None:
++        from . import dsv41_densew4
++
++        dw4_out = dsv41_densew4.try_apply_dense(x, layer, size_n, size_k, bias)
++        if dw4_out is not None:
++            return dw4_out
+     if not getattr(layer, "_dense_mxfp8_ok", False) or bias is not None:
+         return None
+     x2 = x.reshape(-1, x.shape[-1])
+@@ -425,6 +519,12 @@
+ 
+ def try_apply_swiglu(x: torch.Tensor, layer, limit: float = 0.0) -> torch.Tensor | None:
+     """Fused gate_up_proj + SiluAndMul(WithClamp) writing [..., N//2] directly."""
++    if getattr(layer, "_dw4_entry", None) is not None or getattr(layer, "_dw4_pending", None) is not None:
++        from . import dsv41_densew4
++
++        dw4_out = dsv41_densew4.try_apply_swiglu(x, layer, limit)
++        if dw4_out is not None:
++            return dw4_out
+     if (
+         not getattr(layer, "_dense_mxfp8_ok", False)
+         or getattr(layer, "bias", None) is not None
+@@ -453,19 +553,25 @@
+     part, _cnt, part4 = scr
+     w, s = layer.weight, layer.weight_scale.view(torch.uint8)
+     half_n = size_n // 2
+-    if M <= 32:
++    tp4_m64_sw = os.environ.get("VLLM_DSV41_DENSE_TP4_M64", "0") == "1"
++    if M <= (64 if tp4_m64_sw else 32):
+         # On SP=True backbone (5120, 4608), shared_w13 runs on aux_stream()
+         # concurrently with mxfp4_dec2; at M > 8 fall through to lock-free
+         # splitk_swiglu. For DSpark (5120, 2304) on main stream, ksplit_nobarrier
+         # swiglu wins up to M=32.
+         _sw_cfgs = {
+-            (5120, 1152): (0, 13, None, None),  # TP=4 shared_w13
+-            (5120, 2304): (3, 13, 33, 43),      # TP=2 DSpark shared_w13 (M<=32)
+-            (5120, 4608): (2, None, None, None),  # SP=True backbone shared_w13 (M<=8 only)
++            (5120, 1152): (0, 13, None, None, None, None),  # TP=4 shared_w13
++            (5120, 2304): (3, 13, 33, 43, None, None),      # TP=2 DSpark shared_w13 (M<=32)
++            (5120, 4608): (2, None, None, None, None, None),  # SP=True backbone shared_w13 (M<=8 only)
+         }
+-        sw_quad = _sw_cfgs.get((size_k, size_n))
++        sw_quad = _TP4_SW_CFGS.get((size_k, size_n)) if tp4_m64_sw else None
++        if sw_quad is None:
++            sw_quad = _sw_cfgs.get((size_k, size_n))
+         if sw_quad is not None and hasattr(ops, "ksplit_nobarrier_swiglu"):
+-            idx = 0 if M <= 8 else (1 if M <= 16 else (2 if M <= 24 else 3))
++            idx = (
++                0 if M <= 8
++                else (1 if M <= 16 else (2 if M <= 24 else (3 if M <= 32 else (4 if M <= 48 else 5))))
++            )
+             cfg_sw = sw_quad[idx]
+             if cfg_sw is not None and _ksplit_nobar_swiglu_fits(
+                 cfg_sw, size_n, _sm_count(x2.device)
+@@ -492,6 +598,276 @@
+     return None
+ 
+ 
++def try_apply_qchain(
++    x: torch.Tensor,
++    wqa_layer,
++    q_norm_w: torch.Tensor,
++    kv_norm_w: torch.Tensor,
++    eps: float,
++    wqb_layer,
++    *,
++    swa_kv_cache: torch.Tensor | None = None,
++    slot_mapping: torch.Tensor | None = None,
++    positions: torch.Tensor | None = None,
++    cos_sin_cache: torch.Tensor | None = None,
++    block_size: int = 0,
++):
++    if not qchain_enabled():
++        return None
++    if (
++        not getattr(wqa_layer, "_dense_mxfp8_ok", False)
++        or not getattr(wqb_layer, "_dense_mxfp8_ok", False)
++        or getattr(wqa_layer, "bias", None) is not None
++        or getattr(wqb_layer, "bias", None) is not None
++    ):
++        return None
++    if (
++        wqa_layer.input_size_per_partition != 5120
++        or wqa_layer.output_size_per_partition != 1792
++        or wqb_layer.input_size_per_partition != 1280
++        or wqb_layer.output_size_per_partition != 8192
++    ):
++        return None
++    x2 = x.reshape(-1, x.shape[-1])
++    M = x2.size(0)
++    if (
++        M < 1
++        or M > qchain_max_m()
++        or M > 16
++        or x2.dtype != torch.bfloat16
++        or x2.stride(1) != 1
++        or x2.stride(0) % 8
++        or x2.data_ptr() % 16
++    ):
++        return None
++    if _sm_count(x2.device) < 64:
++        return None
++    ops = _kopt_ops()
++    if ops is None:
++        return None
++    scr = scratch(x2.device)
++    if scr is None:
++        return None
++    part, cnt, part4 = scr
++    q_out = torch.empty(M, 8192, dtype=torch.bfloat16, device=x2.device)
++    kv_out = torch.empty(M, 512, dtype=torch.bfloat16, device=x2.device)
++    if (
++        qchain_rope_kv_enabled()
++        and swa_kv_cache is not None
++        and slot_mapping is not None
++        and positions is not None
++        and cos_sin_cache is not None
++        and block_size > 0
++    ):
++        ops.qchain_fused_rope_kv(
++            x2,
++            wqa_layer.weight,
++            wqa_layer.weight_scale.view(torch.uint8),
++            q_norm_w,
++            kv_norm_w,
++            float(eps),
++            wqb_layer.weight,
++            wqb_layer.weight_scale.view(torch.uint8),
++            q_out,
++            kv_out,
++            swa_kv_cache,
++            slot_mapping,
++            positions,
++            cos_sin_cache,
++            int(block_size),
++            part,
++            part4,
++            cnt,
++        )
++        return q_out.reshape(*x.shape[:-1], 8192), kv_out.reshape(*x.shape[:-1], 512), True
++    ops.qchain_fused(
++        x2,
++        wqa_layer.weight,
++        wqa_layer.weight_scale.view(torch.uint8),
++        q_norm_w,
++        kv_norm_w,
++        float(eps),
++        wqb_layer.weight,
++        wqb_layer.weight_scale.view(torch.uint8),
++        q_out,
++        kv_out,
++        part,
++        part4,
++        cnt,
++    )
++    return q_out.reshape(*x.shape[:-1], 8192), kv_out.reshape(*x.shape[:-1], 512), False
++
++
++def try_apply_qchain_split(
++    x: torch.Tensor,
++    wqa_layer,
++    q_norm_w: torch.Tensor,
++    kv_norm_w: torch.Tensor,
++    eps: float,
++    wqb_idx_holder,
++    w2: torch.Tensor,
++    s2: torch.Tensor,
++    *,
++    swa_kv_cache: torch.Tensor | None = None,
++    slot_mapping: torch.Tensor | None = None,
++    positions: torch.Tensor | None = None,
++    cos_sin_cache: torch.Tensor | None = None,
++    block_size: int = 0,
++):
++    if not qchain_enabled():
++        return None
++    if (
++        not getattr(wqa_layer, "_dense_mxfp8_ok", False)
++        or not getattr(wqb_idx_holder, "_dense_mxfp8_ok", False)
++        or getattr(wqa_layer, "bias", None) is not None
++    ):
++        return None
++    if (
++        wqa_layer.input_size_per_partition != 5120
++        or wqa_layer.output_size_per_partition != 1792
++        or wqb_idx_holder.input_size_per_partition != 1280
++        or wqb_idx_holder.n1 != 8192
++        or wqb_idx_holder.n2 != 4096
++    ):
++        return None
++    x2 = x.reshape(-1, x.shape[-1])
++    M = x2.size(0)
++    if (
++        M < 1
++        or M > qchain_max_m()
++        or M > 16
++        or x2.dtype != torch.bfloat16
++        or x2.stride(1) != 1
++        or x2.stride(0) % 8
++        or x2.data_ptr() % 16
++    ):
++        return None
++    if _sm_count(x2.device) < 64:
++        return None
++    ops = _kopt_ops()
++    if ops is None:
++        return None
++    scr = scratch(x2.device)
++    if scr is None:
++        return None
++    part, cnt, part4 = scr
++    q_out = torch.empty(M, 8192, dtype=torch.bfloat16, device=x2.device)
++    idx_out = torch.empty(M, 4096, dtype=torch.bfloat16, device=x2.device)
++    kv_out = torch.empty(M, 512, dtype=torch.bfloat16, device=x2.device)
++    if (
++        qchain_rope_kv_enabled()
++        and swa_kv_cache is not None
++        and slot_mapping is not None
++        and positions is not None
++        and cos_sin_cache is not None
++        and block_size > 0
++    ):
++        ops.qchain_fused_split_rope_kv(
++            x2,
++            wqa_layer.weight,
++            wqa_layer.weight_scale.view(torch.uint8),
++            q_norm_w,
++            kv_norm_w,
++            float(eps),
++            w2,
++            s2.view(torch.uint8),
++            q_out,
++            idx_out,
++            kv_out,
++            swa_kv_cache,
++            slot_mapping,
++            positions,
++            cos_sin_cache,
++            int(block_size),
++            part,
++            part4,
++            cnt,
++        )
++        return (
++            q_out.reshape(*x.shape[:-1], 8192),
++            idx_out.reshape(*x.shape[:-1], 4096),
++            kv_out.reshape(*x.shape[:-1], 512),
++            True,
++        )
++    ops.qchain_fused_split(
++        x2,
++        wqa_layer.weight,
++        wqa_layer.weight_scale.view(torch.uint8),
++        q_norm_w,
++        kv_norm_w,
++        float(eps),
++        w2,
++        s2.view(torch.uint8),
++        q_out,
++        idx_out,
++        kv_out,
++        part,
++        part4,
++        cnt,
++    )
++    return (
++        q_out.reshape(*x.shape[:-1], 8192),
++        idx_out.reshape(*x.shape[:-1], 4096),
++        kv_out.reshape(*x.shape[:-1], 512),
++        False,
++    )
++
++
++def try_apply_woab(
++    o: torch.Tensor,
++    wa_w: torch.Tensor,
++    wa_s: torch.Tensor,
++    wb_layer,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor | None:
++    if not woab_enabled():
++        return None
++    if (
++        not getattr(wb_layer, "_dense_mxfp8_ok", False)
++        or getattr(wb_layer, "bias", None) is not None
++        or getattr(wb_layer, "reduce_results", False)
++        or wb_layer.input_size_per_partition != 2048
++        or wb_layer.output_size_per_partition != 5120
++    ):
++        return None
++    if o.ndim != 3 or o.size(1) != 2 or o.size(2) != 4096:
++        return None
++    M = o.size(0)
++    if (
++        M < 1
++        or M > woab_max_m()
++        or M > 32
++        or o.dtype != torch.bfloat16
++        or o.stride(2) != 1
++        or o.stride(0) % 8
++        or o.stride(1) % 8
++        or o.data_ptr() % 16
++    ):
++        return None
++    if _sm_count(o.device) < 64:
++        return None
++    ops = _kopt_ops()
++    if ops is None or not hasattr(ops, "woab_fused"):
++        return None
++    scr = scratch(o.device)
++    if scr is None:
++        return None
++    part, cnt, part4 = scr
++    res = out if (out is not None and out.shape == (M, 5120) and out.dtype == torch.bfloat16 and out.stride(1) == 1 and out.stride(0) % 8 == 0 and out.data_ptr() % 16 == 0) else torch.empty(M, 5120, dtype=torch.bfloat16, device=o.device)
++    ops.woab_fused(
++        o,
++        wa_w,
++        wa_s.view(torch.uint8),
++        wb_layer.weight,
++        wb_layer.weight_scale.view(torch.uint8),
++        res,
++        part,
++        part4,
++        cnt,
++    )
++    return res
++
++
+ def try_apply_split(
+     x: torch.Tensor,
+     weight: torch.Tensor,
+@@ -501,6 +877,12 @@
+     size_k: int,
+ ) -> tuple[torch.Tensor, torch.Tensor] | None:
+     """Fused GEMM writing two contiguous outputs ([..., size_n0], [..., size_n1]) directly."""
++    from . import dsv41_densew4
++
++    if dsv41_densew4.dense_w4_enabled():
++        dw4_res = dsv41_densew4.try_apply_split(x, weight, weight_scale, size_n0, size_n1, size_k)
++        if dw4_res is not None:
++            return dw4_res
+     size_n = size_n0 + size_n1
+     x2 = x.reshape(-1, x.shape[-1])
+     M = x2.size(0)

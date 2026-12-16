@@ -1,0 +1,226 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/common/engram_hostfunc.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Combines PG1 eager-sync hook with hybrid AVX2/OpenMP eager-prefill Engram mmap gather (_dsv41_engram_cpu.so) for T>=256.
+sha256 of the original file:     055c31d256068d1f9d7f521577d58ca31b0add5343a65b2e08a68dfd4eb9aecf
+sha256 of the file after patch:  cc308004c6fdf678f7fb1d2e205be733682a943b3c1bd96ff74c463ff4d7b654
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/common/engram_hostfunc.py
++++ b/vllm/models/deepseek_v41/common/engram_hostfunc.py
+@@ -1,4 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ """Engram row lookup as a CUDA host node (rig patch, ``VLLM_DSV41_ENGRAM_HOSTFUNC=1``).
+ 
+ For CPU-only SHM Engram tables (``VLLM_DSV41_ENGRAM_SHM_DIR`` + ``VLLM_DSV41_ENGRAM_SHM_REGISTER=0``,
+@@ -81,6 +83,21 @@
+     return _env("STREAM_PER_LAYER", "0") == "1"
+ 
+ 
++# PG1 patch (2026-12-15): VLLM_DSV41_ENGRAM_HOSTFUNC_EAGER_SYNC_DEFER=1 keeps the EAGER_SYNC guarantee (all
++# Engram rows are staged before any decoder-layer work is queued) but waits once after every Engram layer has launched,
++# so with STREAM_PER_LAYER=1 the per-layer host lookups run concurrently instead of back to back.
++_DEFERRED_DONE: list = []
++
++
++def defer_eager_sync() -> bool:
++    return _env("EAGER_SYNC_DEFER", "0") == "1"
++
++
++def flush_deferred_eager_sync() -> None:
++    while _DEFERRED_DONE:
++        _DEFERRED_DONE.pop(0).synchronize()
++
++
+ class _Work(ctypes.Structure):
+     # Mirror of ers_work in engram_rowstore.cpp (sizeof == 40).
+     _fields_ = [
+@@ -93,6 +110,28 @@
+ 
+ 
+ _LIB: ctypes.CDLL | None = None
++_CHERRY_CPU_LIB: ctypes.CDLL | None = None
++
++
++def _cherry_mmap_enabled() -> bool:
++    return os.environ.get("VLLM_DSV41_CHERRY_ENGRAM_MMAP_PREFILL", "0") == "1"
++
++
++def _load_cherry_cpu_lib() -> ctypes.CDLL:
++    global _CHERRY_CPU_LIB
++    if _CHERRY_CPU_LIB is not None:
++        return _CHERRY_CPU_LIB
++    cand = os.environ.get("VLLM_DSV41_CHERRY_ENGRAM_CPU_LIB", "").strip()
++    if not cand:
++        cand = str(Path(__file__).with_name("_dsv41_engram_cpu.so"))
++    lib = ctypes.CDLL(cand)
++    P, I64, I32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int
++    lib.engram_cpu_gather_fp8.argtypes = [
++        P, I64, P, I64, P, P, P, I64, I64, I64, I64, I64, I64, I64, I32
++    ]
++    lib.engram_cpu_gather_fp8.restype = None
++    _CHERRY_CPU_LIB = lib
++    return lib
+ _LIB_LOCK = threading.Lock()
+ 
+ 
+@@ -853,6 +892,7 @@
+         if _env("SELFTEST", "1") != "0":
+             self._selftest()
+         self._warm_kernels()
++        self._init_cherry_mmap()
+         st = self.store.stats()
+         logger.info(
+             "engram hostfunc layer %s rank %d: rows [%d,%d) files %s, T_max=%d part=%d valid=%d threads=%d "
+@@ -863,6 +903,75 @@
+             int(bool(self.flags & FLAG_NOWAIT)), self.launch_mode, self._bg_budget, self._num_sms,
+             " ZERO-DIAGNOSTIC" if self.flags & FLAG_ZERO else "")
+ 
++    def _init_cherry_mmap(self) -> None:
++        self._mmap_ok = False
++        self._mmap_lib = None
++        self._mmap_w_ptr = 0
++        self._mmap_s_ptr = 0
++        self._mmap_v0 = 0
++        self._mmap_v1 = 0
++        self._mmap_ids_i64 = None
++        self._mmap_min_t = 256
++        self._mmap_threads = 12
++        self._mmap_calls = 0
++        self._mmap_ns_total = 0
++        self._mmap_ns_max = 0
++        if not _cherry_mmap_enabled():
++            return
++        emb = self.emb
++        if getattr(emb, "_shm_multi_shards", None) is not None:
++            logger.warning("engram hostfunc layer %s: cherry mmap skipped (multi-shard)", self.layer)
++            return
++        w_t = getattr(emb, "weight", None)
++        s_t = getattr(emb, "weight_scale_inv", None)
++        if (
++            w_t is None or s_t is None
++            or not w_t.is_cpu or not s_t.is_cpu
++            or not w_t.is_contiguous() or not s_t.is_contiguous()
++            or self.rb != self.dim or self.sb != self.dim // self.qb
++        ):
++            logger.warning("engram hostfunc layer %s: cherry mmap skipped (layout mismatch)", self.layer)
++            return
++        try:
++            lib = _load_cherry_cpu_lib()
++        except Exception as exc:
++            logger.warning("engram hostfunc layer %s: cherry mmap lib load failed (%s)", self.layer, exc)
++            return
++        self._mmap_lib = lib
++        self._mmap_w_ptr = int(w_t.data.data_ptr())
++        self._mmap_s_ptr = int(s_t.data.data_ptr())
++        self._mmap_v0 = int(emb.vocab_start_idx)
++        self._mmap_v1 = int(emb.vocab_end_idx)
++        self._mmap_ids_i64 = np.empty((self.T_max, self.vh), dtype=np.int64)
++        self._mmap_min_t = max(1, int(os.environ.get("VLLM_DSV41_CHERRY_ENGRAM_MMAP_MIN_T", "256")))
++        self._mmap_threads = max(1, int(os.environ.get("VLLM_DSV41_CHERRY_ENGRAM_MMAP_THREADS", "12")))
++        # Self-verify 32 rows (including -1 and boundary ids) against _reference_bytes (0-diff required)
++        lo, hi = self._mmap_v0, self._mmap_v1
++        g = torch.Generator(device="cpu").manual_seed(4321 + (self.layer or 0))
++        test_ids = torch.randint(lo, hi, (16, self.vh), generator=g, dtype=torch.int64, device="cpu")
++        test_ids[0, 0] = -1
++        test_ids[1, 0] = lo
++        test_ids[2, 0] = hi - 1
++        test_ids[3, 0] = hi
++        test_np = np.ascontiguousarray(test_ids.numpy())
++        w_chk = np.full((16 * self.part, self.rb), 0xAA, dtype=np.uint8)
++        s_chk = np.full((16 * self.part, self.sb), 0xAA, dtype=np.uint8)
++        lib.engram_cpu_gather_fp8(
++            self._mmap_w_ptr, self.rb, self._mmap_s_ptr, self.sb, test_np.ctypes.data,
++            w_chk.ctypes.data, s_chk.ctypes.data,
++            lo, hi, 16, self.part, self.vh, self.dim, self.qb, min(self._mmap_threads, 4),
++        )
++        w_ref, s_ref = self._reference_bytes(test_np)
++        if not (np.array_equal(w_chk, w_ref) and np.array_equal(s_chk, s_ref)):
++            raise RuntimeError(f"engram hostfunc layer {self.layer}: cherry mmap selftest FAILED!")
++        self._mmap_ok = True
++        logger.info(
++            "engram hostfunc layer %s rank %d: cherry mmap prefill ENABLED "
++            "(min_t=%d threads=%d lib=%s selftest=0-diff)",
++            self.layer, _rank(), self._mmap_min_t, self._mmap_threads,
++            os.environ.get("VLLM_DSV41_CHERRY_ENGRAM_CPU_LIB", "builtin"),
++        )
++
+     def _start_threads(self) -> None:
+         _start_io_watchdog()
+         stats_s = _env_int("STATS", 0)
+@@ -989,15 +1098,49 @@
+         if not capturing:
+             self._check_io()
+         T = self._prepare_ids(hash_ids, padding)
+-        start_ev.record(current)
+-        with torch.cuda.stream(pstream):
+-            pstream.wait_event(start_ev)
+-            self._enqueue_chain(T, rows, pstream, background=True)
+-            done_ev.record(pstream)
++        if self._mmap_ok and not capturing and T >= self._mmap_min_t:
++            if self._last_done is not None:
++                self._last_done.synchronize()
++            with torch.cuda.stream(current):
++                self.host_ids[:T].copy_(self.dev_ids[:T], non_blocking=False)
++            np.copyto(self._mmap_ids_i64[:T], self.host_ids[:T].numpy())
++            _t0_ns = time.perf_counter_ns()
++            self._mmap_lib.engram_cpu_gather_fp8(
++                self._mmap_w_ptr, self.rb,
++                self._mmap_s_ptr, self.sb,
++                self._mmap_ids_i64.ctypes.data,
++                self.host_w.data_ptr(), self.host_s.data_ptr(),
++                self._mmap_v0, self._mmap_v1,
++                T, self.part, self.vh, self.dim, self.qb, self._mmap_threads,
++            )
++            _dt_ns = time.perf_counter_ns() - _t0_ns
++            self._mmap_calls += 1
++            self._mmap_ns_total += _dt_ns
++            if _dt_ns > self._mmap_ns_max:
++                self._mmap_ns_max = _dt_ns
++            n = T * self.part
++            with torch.cuda.stream(pstream):
++                self.dev_w[:n].copy_(self.host_w[:n], non_blocking=True)
++                self.dev_s[:n].copy_(self.host_s[:n], non_blocking=True)
++                grid = self._grid(n, self._bg_budget)
++                self._kernel[(grid,)](
++                    self.dev_w, self.dev_s, rows.view(n, self.dim), n,
++                    DIM=self.dim, QUANT_BLOCK=self.qb, BLOCK_R=16, GRID=grid,
++                )
++                done_ev.record(pstream)
++        else:
++            start_ev.record(current)
++            with torch.cuda.stream(pstream):
++                pstream.wait_event(start_ev)
++                self._enqueue_chain(T, rows, pstream, background=True)
++                done_ev.record(pstream)
+         if not capturing:
+             self._last_done = done_ev
+         if T and self._eager_sync and not _capturing():
+-            done_ev.synchronize()
++            if defer_eager_sync():  # PG1 patch: sync after all layers launched (lookups run concurrently)
++                _DEFERRED_DONE.append(done_ev)
++            else:
++                done_ev.synchronize()
+         if self._verify_every > 0 and T and not _capturing():
+             self._calls += 1
+             if self._calls % self._verify_every == 0:
+@@ -1173,3 +1316,10 @@
+                 100.0 * d["w_hits"] / max(1, reads), d["w_misses"], d["s_misses"],
+                 d["ns_total"] / lk / 1e3, cur["ns_max"] / 1e3, d["pool_calls"], d["inline_calls"],
+                 cur["max_rows"], cur["nowait_disabled"], cur["io_errors"], d["io_retries"], overlap)
++            if self._mmap_ok and self._mmap_calls > 0:
++                logger.info(
++                    "engram hostfunc cherry_mmap layer %s rank %d: calls=%d avg=%.1fus max=%.1fus",
++                    self.layer, _rank(), self._mmap_calls,
++                    (self._mmap_ns_total / self._mmap_calls) / 1e3,
++                    self._mmap_ns_max / 1e3,
++                )

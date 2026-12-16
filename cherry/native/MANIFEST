@@ -1,0 +1,3 @@
+# Native OpenMP + AVX2 CPU extension built from source by cherry/native/build_native.sh.
+# name  dest  source
+_dsv41_engram_cpu.so  /cherry/_dsv41_engram_cpu.so  engram_cpu_gather.cpp

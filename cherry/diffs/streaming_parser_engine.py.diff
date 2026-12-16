@@ -1,0 +1,346 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/parser/engine/streaming_parser_engine.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Adds streaming tool-call parser recovery handling when VLLM_DSV41_CHERRY_PARSER_RECOVERY=1.
+sha256 of the original file:     a17df2f43c3605ce0999c35a9d299df6e8cd9aaf482cc4d51a8d832764251089
+sha256 of the file after patch:  2dd664d97279bc938d60a66067708c1d26de02579308f36209e4a8a69ef2ced3
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/parser/engine/streaming_parser_engine.py
++++ b/vllm/parser/engine/streaming_parser_engine.py
+@@ -1,11 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ """Streaming parser engine that orchestrates token ID scanning,
+ incremental lexing, and state-machine-driven semantic event emission."""
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Sequence
++from collections.abc import Callable, Sequence
+ from dataclasses import dataclass
+ 
+ from vllm.parser.engine.events import EventType, SemanticEvent
+@@ -164,6 +166,19 @@
+             for (state, terminal), tr in config.transitions.items()
+             if state in self._TOOL_STATES and tr.next_state not in self._TOOL_STATES
+         )
++        # Upstream DeepSeek V4 keeps (TOOL_BETWEEN, TOOL_END) -> TOOL_BETWEEN;
++        # include those silent outer closers so provisional recovery swallows
++        # a stray closing wrapper after returning to CONTENT.
++        self._recovery_outer_closers: frozenset[str] = (
++            self._tool_exit_terminals
++            | frozenset(
++                terminal
++                for (state, terminal), tr in config.transitions.items()
++                if state == ParserState.TOOL_BETWEEN
++                and tr.next_state == ParserState.TOOL_BETWEEN
++                and not tr.events
++            )
++        )
+ 
+         self._reasoning_markup_terminals: frozenset[str] = (
+             self._compute_reasoning_markup_terminals()
+@@ -171,6 +186,11 @@
+ 
+         self.skip_tool_parsing = False
+         self.skip_reasoning_parsing = False
++        # Optional parser-owned callbacks for provisional tool-call recovery
++        # (survive reset across requests on the same parser instance).
++        self.recovery_tool_name_validator: Callable[[str], bool] | None = None
++        self.recovery_headless_enabled: bool = False
++        self.recovery_headless_tool_inferrer: Callable[[str], str | None] | None = None
+         self.reset(initial_state=initial_state)
+ 
+     @property
+@@ -219,7 +239,18 @@
+         self._lexer.reset()
+         self._message_header_buffer = ""
+         self._message_header_token_count = 0
++        self._preamble_buffer = ""
++        self._preamble_token_count = 0
+         self._in_skipped_tool_span = False
++        self._recovery_hold_active = False
++        self._recovery_hold_events: list[SemanticEvent] = []
++        self._recovery_hold_raw = ""
++        self._recovery_hold_token_count = 0
++        self._recovery_hold_name = ""
++        self._recovery_prior_state = self.state
++        self._recovery_prior_tool_index = -1
++        self._recovery_outer_closer_pending = False
++        self._recovery_headless = False
+         self._reset_args_state()
+         self._reset_json_collection_state()
+ 
+@@ -298,6 +329,9 @@
+ 
+         events.extend(self._process_lex_tokens(self._lexer.flush()))
+ 
++        if self._recovery_hold_active:
++            events.extend(self._abort_recovery_hold())
++
+         if self._args_buffer:
+             events.append(
+                 SemanticEvent(
+@@ -315,6 +349,18 @@
+             ParserState.TOOL_NAME,
+             ParserState.TOOL_BETWEEN,
+         ):
++            if self.state == ParserState.TOOL_PREAMBLE and self._preamble_buffer:
++                if self._preamble_buffer.strip():
++                    events.append(
++                        SemanticEvent(
++                            EventType.TEXT_CHUNK,
++                            value=self._preamble_buffer,
++                            tool_index=self.tool_index,
++                            token_count=self._preamble_token_count,
++                        )
++                    )
++                self._preamble_buffer = ""
++                self._preamble_token_count = 0
+             # In collection mode a closed element has already emitted its
+             # TOOL_CALL_END; only a truncated (still-open) element needs one.
+             end_open_call = (
+@@ -327,6 +373,7 @@
+                     SemanticEvent(
+                         EventType.TOOL_CALL_END,
+                         tool_index=self.tool_index,
++                        truncated=True,
+                     )
+                 )
+             self.state = ParserState.CONTENT
+@@ -413,12 +460,30 @@
+     def _on_terminal(
+         self, terminal: str, value: str, token_count: int = 0
+     ) -> list[SemanticEvent]:
++        if (
++            self._recovery_outer_closer_pending
++            and self.state == ParserState.CONTENT
++            and terminal in self._recovery_outer_closers
++        ):
++            self._recovery_outer_closer_pending = False
++            return []
++
+         key = (self.state, terminal)
+         transition = self.config.transitions.get(key)
+ 
+         if transition is None:
++            # DROP_TERMINAL must never enter provisional recovery buffers.
+             if self._has_drops and terminal == DROP_TERMINAL:
+                 return []
++            if self._recovery_hold_active and self.state == ParserState.TOOL_NAME:
++                events = self._abort_recovery_hold()
++                events.extend(self._on_terminal(terminal, value, token_count))
++                return events
++            if self._recovery_hold_active and self.state == ParserState.TOOL_ARGS:
++                # DSML parameter closers are terminals with no state transition.
++                # During recovery they remain part of the candidate invoke and
++                # must stay buffered as arguments.
++                return self._emit_for_state(value, token_count)
+             # The projected skip state may not define the wrapper closer.
+             if self.skip_tool_parsing and terminal in self._tool_exit_terminals:
+                 self._in_skipped_tool_span = False
+@@ -485,10 +550,24 @@
+         return self._apply_transition(transition, value, token_count)
+ 
+     def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
++        if self._recovery_hold_active:
++            return self._hold_recovery_text(text, token_count)
++        return self._emit_for_state_now(text, token_count)
++
++    def _emit_for_state_now(
++        self, text: str, token_count: int = 0
++    ) -> list[SemanticEvent]:
+         if self.state == ParserState.MESSAGE_HEADER:
+             self._message_header_buffer += text
+             self._message_header_token_count += token_count
+             return []
++        if (
++            self.state == ParserState.TOOL_PREAMBLE
++            and ParserState.TOOL_PREAMBLE not in self.config.content_events
++        ):
++            self._preamble_buffer += text
++            self._preamble_token_count += token_count
++            return []
+         if self.state == ParserState.TOOL_ARGS:
+             if self.config.tool_call_body_collection is not None:
+                 return self._feed_json_collection_text(text)
+@@ -514,6 +593,23 @@
+             ]
+         return []
+ 
++    def _hold_recovery_text(
++        self, text: str, token_count: int = 0
++    ) -> list[SemanticEvent]:
++        self._recovery_hold_raw += text
++        self._recovery_hold_token_count += token_count
++
++        if self.state == ParserState.TOOL_NAME:
++            self._recovery_hold_name += text
++            # Tool names are expected to be compact. Avoid delaying an entire
++            # response if ordinary prose happens to quote an unterminated
++            # invoke marker.
++            if len(self._recovery_hold_name) > 256 or "\n" in self._recovery_hold_name:
++                return self._abort_recovery_hold()
++
++        self._recovery_hold_events.extend(self._emit_for_state_now(text, token_count))
++        return []
++
+     def _on_content(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
+         if not text:
+             return []
+@@ -525,6 +621,121 @@
+         value: str,
+         token_count: int = 0,
+     ) -> list[SemanticEvent]:
++        if self._recovery_hold_active:
++            return self._advance_recovery_hold(transition, value, token_count)
++        if transition.provisional_tool_call:
++            if self.recovery_tool_name_validator is None:
++                return self._emit_for_state(value, token_count)
++            return self._begin_recovery_hold(transition, value, token_count)
++        if (
++            self._recovery_outer_closer_pending
++            and self.state == ParserState.CONTENT
++            and transition.next_state in self._TOOL_STATES
++        ):
++            self._recovery_outer_closer_pending = False
++        return self._run_transition(transition, value, token_count)
++
++    def _begin_recovery_hold(
++        self,
++        transition: Transition,
++        value: str,
++        token_count: int,
++    ) -> list[SemanticEvent]:
++        prior_state = self.state
++        prior_tool_index = self.tool_index
++        held_events = self._run_transition(transition, value, token_count)
++        self._recovery_hold_active = True
++        self._recovery_hold_events = held_events
++        self._recovery_hold_raw = value
++        self._recovery_hold_token_count = token_count
++        self._recovery_hold_name = ""
++        self._recovery_prior_state = prior_state
++        self._recovery_prior_tool_index = prior_tool_index
++        return []
++
++    def _advance_recovery_hold(
++        self,
++        transition: Transition,
++        value: str,
++        token_count: int,
++    ) -> list[SemanticEvent]:
++        self._recovery_hold_raw += value
++        self._recovery_hold_token_count += token_count
++
++        if self.state == ParserState.TOOL_NAME:
++            validator = self.recovery_tool_name_validator
++            if validator is None or not validator(self._recovery_hold_name):
++                if self.recovery_headless_enabled:
++                    return self._begin_headless_from_hold()
++                return self._abort_recovery_hold()
++            self._recovery_hold_events.extend(
++                self._run_transition(transition, value, token_count)
++            )
++            return []
++
++        if self.state == ParserState.TOOL_ARGS:
++            if not transition.commit_provisional_tool_call:
++                return self._abort_recovery_hold()
++            if self._recovery_headless:
++                inferrer = self.recovery_headless_tool_inferrer
++                if inferrer is None or inferrer(self._recovery_hold_raw) is None:
++                    # The parameters name no tool; restore the block as text
++                    # instead of committing a nameless call that would vanish.
++                    return self._abort_recovery_hold()
++            transition_events = self._run_transition(transition, value, token_count)
++            self._recovery_hold_events.extend(transition_events)
++            events = self._recovery_hold_events
++            self._clear_recovery_hold()
++            # A recovered invoke started outside a valid outer tool wrapper.
++            # Do not leave it in TOOL_BETWEEN: subsequent text is content, and
++            # a following bare invoke must enter the provisional path again.
++            self.state = ParserState.CONTENT
++            self._recovery_outer_closer_pending = True
++            return events
++
++        return self._abort_recovery_hold()
++
++    def _abort_recovery_hold(self) -> list[SemanticEvent]:
++        raw = self._recovery_hold_raw
++        token_count = self._recovery_hold_token_count
++        self.state = self._recovery_prior_state
++        self.tool_index = self._recovery_prior_tool_index
++        self._reset_args_state()
++        self._clear_recovery_hold()
++        return self._emit_for_state_now(raw, token_count)
++
++    def _begin_headless_from_hold(self) -> list[SemanticEvent]:
++        """Reinterpret a name-less provisional recovery as a headless call."""
++        self._recovery_hold_events = [
++            e for e in self._recovery_hold_events if e.type != EventType.TOOL_NAME
++        ]
++        self.state = ParserState.TOOL_ARGS
++        self._recovery_headless = True
++        self._recovery_hold_name = ""
++        if self._recovery_hold_raw:
++            self._recovery_hold_events.append(
++                SemanticEvent(
++                    EventType.ARG_VALUE_CHUNK,
++                    value=self._recovery_hold_raw,
++                    tool_index=self.tool_index,
++                )
++            )
++        return []
++
++    def _clear_recovery_hold(self) -> None:
++        self._recovery_hold_active = False
++        self._recovery_hold_events = []
++        self._recovery_hold_raw = ""
++        self._recovery_hold_token_count = 0
++        self._recovery_hold_name = ""
++        self._recovery_headless = False
++
++    def _run_transition(
++        self,
++        transition: Transition,
++        value: str,
++        token_count: int = 0,
++    ) -> list[SemanticEvent]:
+         events: list[SemanticEvent] = []
+         previous_state = self.state
+         message_header = ""
+@@ -549,6 +760,23 @@
+             message_header_token_count = self._message_header_token_count
+             self._message_header_buffer = ""
+             self._message_header_token_count = 0
++        elif previous_state == ParserState.TOOL_PREAMBLE:
++            preamble_buf = self._preamble_buffer
++            preamble_toks = self._preamble_token_count
++            self._preamble_buffer = ""
++            self._preamble_token_count = 0
++            if (
++                transition.next_state == ParserState.CONTENT
++                and preamble_buf.strip()
++            ):
++                events.append(
++                    SemanticEvent(
++                        EventType.TEXT_CHUNK,
++                        value=preamble_buf,
++                        tool_index=self.tool_index,
++                        token_count=preamble_toks,
++                    )
++                )
+ 
+         self.state = transition.next_state
+ 

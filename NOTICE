@@ -2,8 +2,8 @@ DeepSeek-V4.1-Flash-1214 on 8x A100 80GB PCIe (serving recipe)
 Copyright 2026 darkmaniac7
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
-It configures, runs or refers to the projects below. Apart from the diffs in f4/diffs/, m16/diffs/ and pg1/diffs/ (see
-item 6), it contains no code of theirs.
+It configures, runs or refers to the projects below. Apart from the diffs and native extension sources in f4/, m16/,
+pg1/, v3/ and cherry/ (see item 7), it contains no code of theirs.
 
 1. dsv41-sm80-hostkv (https://github.com/domrockt/dsv41-sm80-hostkv), Apache License 2.0
    Copyright 2026 the dsv41-sm80-hostkv contributors
@@ -19,27 +19,46 @@ item 6), it contains no code of theirs.
 3. vLLM (https://github.com/vllm-project/vllm), Apache License 2.0
    Copyright contributors to the vLLM project. The inference engine underneath both projects above.
 
-4. DeepSeek-V4.1-Flash-1214 (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), MIT License
+4. HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340),
+   Apache License 2.0
+   The cherry/ patch set and cherry/native/engram_cpu_gather.cpp adapt the following components from
+   HalfVulpes/Deepinfer-SM80 (and upstream vLLM / Zanooda 0007, Apache License 2.0):
+     - Scheduler KV-abort race fix (commit 61145df9, bounded FIFO tracking for OffloadingConnector)
+     - Zanooda 0007 DeepSeek-V4.1 streaming tool-call parser recovery
+     - DeepSeek-V4.1 thinking, tool-name and JSON API validation guards
+     - Engram VL sentinel out-of-bounds map_size guard
+     - MoE prefill stream-keyed workspace LRU and T=0 / int64 bounds guard
+     - OpenMP + AVX2 CPU gather and FP8-to-BF16 dequantizer (engram_cpu_gather.cpp -> _dsv41_engram_cpu.so)
+
+5. DeepSeek-V4.1-Flash-1214 (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), MIT License
    Copyright (c) 2023 DeepSeek. The model. Its weights are not part of this repository.
 
-5. OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored
+6. OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored
    (https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored), MIT License
    The refusal-removal edit (edit.safetensors, revision 9b1a13fd6656c47aab4b6e0031e504b1db046ad6) that
    build_ou_view.py applies to the official weights. OpenUncensored's release notes describe the edit basis as
    following mrfakename's abliteration recipe for DeepSeek-V4.1-Flash, at 1.15x strength.
+   The optional S4b DSpark drafter overlay (overlay-s4b-drafter.safetensors, MIT License) is hosted separately on
+   Hugging Face and is not part of this repository.
 
-6. Modified engine files (f4/diffs/, m16/diffs/, pg1/diffs/)
+7. Modified engine files and native extension sources (f4/, m16/, pg1/, v3/, cherry/)
    The diffs modify files of the vLLM package inside the dsv41-sm80-hostkv image built from commit
    d79c4c9d998440f07b51812e0482d608fb74c9cd, all under the Apache License 2.0:
-     F4:  vllm/v1/core/sched/dsv41_fixed_policy.py, vllm/v1/core/sched/dsv41_measured_policy.py, vllm/config/vllm.py,
-          vllm/v1/attention/backends/mla/sparse_swa.py  (vLLM and canoziia/vllm-sm80, items 2 and 3)
-     m16: vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py  (vLLM and canoziia/vllm-sm80, items 2 and 3)
-     PG1: vllm/models/deepseek_v41/nvidia/model.py  (canoziia/vllm-sm80 as modified by dsv41-sm80-hostkv, items 1 and 2),
-          vllm/models/deepseek_v41/common/engram_hostfunc.py  (dsv41-sm80-hostkv, item 1, which adapts code from
-          zebgop-ops/dsv41reap-pp, Apache License 2.0)
+     F4:     vllm/v1/core/sched/dsv41_fixed_policy.py, vllm/v1/core/sched/dsv41_measured_policy.py, vllm/config/vllm.py,
+             vllm/v1/attention/backends/mla/sparse_swa.py (vLLM and canoziia/vllm-sm80, items 2 and 3)
+     m16:    vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py (vLLM and canoziia/vllm-sm80, items 2 and 3)
+     PG1:    vllm/models/deepseek_v41/nvidia/model.py (canoziia/vllm-sm80 as modified by dsv41-sm80-hostkv, items 1 and 2),
+             vllm/models/deepseek_v41/common/engram_hostfunc.py (dsv41-sm80-hostkv, item 1, which adapts code from
+             zebgop-ops/dsv41reap-pp, Apache License 2.0)
+     v3:     14 modified vLLM / canoziia/vllm-sm80 files (see v3/MANIFEST), 2 extra files (v3/extra/dsv41_densew4.py,
+             v3/extra/ext_cost_9_c12.json), and SM80 CUDA extension sources (v3/native/kopt_kernels.cu,
+             v3/native/densew4_v5.cu), all under Apache License 2.0
+     cherry: 14 modified vLLM / dsv41-sm80-hostkv files (see cherry/MANIFEST) and cherry/native/engram_cpu_gather.cpp
+             derived from HalfVulpes/Deepinfer-SM80 (item 4), all under Apache License 2.0
    The diffs contain excerpts of those files as context lines. build_engine_patches.sh applies them to the files of the
-   user's own image; the resulting files are modified versions of the originals under the Apache License 2.0. Each diff
-   starts with a modification notice that names the file, the change, its author (darkmaniac7) and date (2026-12-15),
-   and the sha256 of the file before and after.
+   user's own image and compiles the native extensions from source inside a CPU-only container of that image; the
+   resulting files are modified versions of the originals under the Apache License 2.0. Each diff starts with a
+   modification notice that names the file, the change, its author (darkmaniac7) and date, and the sha256 of the file
+   before and after.
 
 Third-party software inside the container images (CUDA, PyTorch and others) is under its own licenses.

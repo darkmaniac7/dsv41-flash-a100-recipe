@@ -1,0 +1,135 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/tokenizers/deepseek_v41_encoding.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Adds DeepSeek-V4.1 streaming tool-call encoding recovery helpers when VLLM_DSV41_CHERRY_PARSER_RECOVERY=1.
+sha256 of the original file:     bfb94f09f5ce57e5d528018b1bfe529ddf32dad5790b72d1eb9a04e149cd4a13
+sha256 of the file after patch:  16dcbc617c7af5023e26865844216533a605ce8fc03fd0a783e0ad6ef6ccc321
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/tokenizers/deepseek_v41_encoding.py
++++ b/vllm/tokenizers/deepseek_v41_encoding.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ # ruff: noqa
+ 
+ """Text encoding adapted from the DeepSeek V4.1 reference encoder.
+@@ -15,6 +17,7 @@
+ 
+ import copy
+ import json
++import os
+ from typing import Any, Dict, List, Optional, Tuple, Union
+ 
+ bos_token: str = "<｜begin▁of▁sentence｜>"
+@@ -60,13 +63,41 @@
+         return json.dumps(value, ensure_ascii=True)
+ 
+ 
++def _cherry_api_guards() -> bool:
++    return os.environ.get("VLLM_DSV41_CHERRY_API_GUARDS", "0") == "1"
++
++
++def _namespace_name(namespace):
++    if isinstance(namespace, dict):
++        namespace = namespace.get("name")
++        if not namespace:
++            raise ValueError("Tool namespace requires a name")
++    if namespace is not None:
++        if not isinstance(namespace, str) or not namespace or "::" in namespace:
++            raise ValueError(f"Invalid tool namespace: {namespace}")
++    return namespace
++
++
++def _tool_namespace(tool, function):
++    outer = tool.get("namespace")
++    inner = function.get("namespace")
++    if outer is None:
++        return inner
++    if inner is not None and _namespace_name(outer) != _namespace_name(inner):
++        raise ValueError("Conflicting tool and function namespaces")
++    return outer
++
++
+ def tools_from_openai_format(tools):
+     """Extract function definitions with namespace-qualified names."""
+     functions = []
++    guarded = _cherry_api_guards()
+     for tool in tools:
+         function = dict(tool["function"])
+         if tool.get("namespace") is not None:
+-            function["namespace"] = tool["namespace"]
++            function["namespace"] = (
++                _tool_namespace(tool, function) if guarded else tool["namespace"]
++            )
+         function["name"] = _tool_name_for_encoding(function)
+         namespace = function.pop("namespace", None)
+         if isinstance(namespace, dict) and namespace.get("description"):
+@@ -81,6 +112,18 @@
+     name: str, namespace: Optional[str] = None
+ ) -> Tuple[Optional[str], str]:
+     """Split a qualified name and validate any explicit namespace."""
++    if _cherry_api_guards():
++        if not isinstance(name, str) or not name:
++            raise ValueError("Expected a nonempty tool name")
++        namespace = _namespace_name(namespace)
++        prefix, separator, bare_name = name.partition("::")
++        if separator:
++            if not prefix or not bare_name or "::" in bare_name:
++                raise ValueError(f"Invalid qualified tool name: {name}")
++            if namespace not in (None, prefix):
++                raise ValueError(f"Conflicting tool namespaces: {namespace} != {prefix}")
++            namespace, name = prefix, bare_name
++        return namespace, name
+     prefix, separator, bare_name = name.partition("::")
+     if separator:
+         assert namespace in (None, prefix), (
+@@ -95,10 +138,14 @@
+ 
+ 
+ def _tool_name_for_encoding(tool: Dict[str, Any]) -> str:
+-    namespace = tool.get("namespace")
+-    if isinstance(namespace, dict):
+-        namespace = namespace["name"]
+-    namespace, name = _split_tool_name(tool["name"], namespace)
++    if _cherry_api_guards():
++        namespace = _namespace_name(tool.get("namespace"))
++        namespace, name = _split_tool_name(tool.get("name"), namespace)
++    else:
++        namespace = tool.get("namespace")
++        if isinstance(namespace, dict):
++            namespace = namespace["name"]
++        namespace, name = _split_tool_name(tool["name"], namespace)
+     return name if namespace is None else f"{namespace}::{name}"
+ 
+ 
+@@ -107,10 +154,16 @@
+     calls = []
+     for tool_call in tool_calls:
+         function = tool_call["function"]
+-        namespace, name = _split_tool_name(
+-            function["name"],
+-            tool_call.get("namespace") or function.get("namespace"),
+-        )
++        if _cherry_api_guards():
++            namespace, name = _split_tool_name(
++                function.get("name"),
++                _tool_namespace(tool_call, function),
++            )
++        else:
++            namespace, name = _split_tool_name(
++                function["name"],
++                tool_call.get("namespace") or function.get("namespace"),
++            )
+         call = {"name": name, "arguments": function["arguments"]}
+         if namespace is not None:
+             call["namespace"] = namespace

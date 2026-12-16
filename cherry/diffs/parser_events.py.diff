@@ -1,0 +1,30 @@
+Hybrid Engram prefill and stability pack (cherry) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/parser/engine/events.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-16. The change is licensed under the
+Apache License 2.0.
+Derived in part from HalfVulpes/Deepinfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits
+c483fc5c / 7faec340, Apache License 2.0) and upstream vLLM / Zanooda 0007 (Apache License 2.0).
+What changed:
+  Adds streaming parser recovery event support when VLLM_DSV41_CHERRY_PARSER_RECOVERY=1.
+sha256 of the original file:     fc094827b5444dd7ec986a430fc26615f0b1a5de4fcd132a4d4e210a4c1c552d
+sha256 of the file after patch:  79bfdaa6bbaf359567a1a5a980712d4fd7e88b297db498a4853556fe96dcd3e3
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/parser/engine/events.py
++++ b/vllm/parser/engine/events.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Cherry-pick attribution: adapted from HalfVulpes/DeepInfer-SM80 (https://github.com/HalfVulpes/Deepinfer-SM80, commits c483fc5c / 7faec340,
++# Apache-2.0 License) and upstream vLLM / Zanooda 0007 (Apache-2.0).
+ """Semantic event types emitted by the streaming parser engine."""
+ 
+ from __future__ import annotations
+@@ -25,3 +27,4 @@
+     value: str = ""
+     tool_index: int = -1
+     token_count: int = 0
++    truncated: bool = False
