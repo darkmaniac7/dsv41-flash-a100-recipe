@@ -1,0 +1,28 @@
+Router fix for 9-16 rows per step (m16) for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (vLLM / canoziia/vllm-sm80 code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-15. The change is licensed under the
+Apache License 2.0.
+What changed:
+  At 9 to 16 rows per decode step, the fused router kernel skips its fused align step when
+  VLLM_DSV41_ROUTER_M16_NOALIGN=1, so the engine uses its two-kernel gate/top-k path and the regular align kernel
+  (same expert ids and weights, bit for bit). 4 added lines; without the variable nothing changes.
+sha256 of the original file:     cc5def4069eb4a27538606bc043f29c3220f28cff6127d367dd710dfe7b11e8e
+sha256 of the file after patch:  b0d1b40c9966b8199d440f8d22a6172a2d6d63bd35aa49c5bcb80fdab282b981
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py
++++ b/vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py
+@@ -525,6 +525,10 @@
+         )
+     )
+ 
++    # m16 router fix (2026-12-15): at 9..16 rows the fused-align m16 router kernel (16.8-18.2 us isolated, 26.8 us in-model) is
++    # slower than the two-kernel gate/top-k (10.9-11.2 us; same top-k bits) plus the regular moe_align_block_size.
++    if do_align and 8 < M <= 16 and os.environ.get("VLLM_DSV41_ROUTER_M16_NOALIGN", "0") == "1":
++        do_align = False
+     dev = hidden_states.device
+     sk_scr = 7 if E == 384 else 10
+     fgta_sent = _fgta_sent(dev) if (M >= 3 and E != 384) else None

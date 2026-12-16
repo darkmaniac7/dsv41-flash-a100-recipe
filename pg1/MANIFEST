@@ -1,0 +1,5 @@
+# PG1 prefill profile: files of the vLLM package in the dsv41-sm80-hostkv image (commit d79c4c9),
+# relative to /usr/local/lib/python3.14/dist-packages.
+# name  path  sha256-of-original  sha256-after-patch
+model.py  vllm/models/deepseek_v41/nvidia/model.py  724eb56f1232742ca505755d6122ea568eec3d38bd36fd9994d6becf9e90f03c  1182599a1a07b9726768997a8987a809c219a023139d98c8458fc2af470c674e
+engram_hostfunc.py  vllm/models/deepseek_v41/common/engram_hostfunc.py  055c31d256068d1f9d7f521577d58ca31b0add5343a65b2e08a68dfd4eb9aecf  ac58709484ebde97875091c3998ebd5fd8ed824e961c89e8f2fce7ebb1e49c54

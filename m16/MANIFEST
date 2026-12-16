@@ -1,0 +1,4 @@
+# Router fix for 9-16 rows per step (m16): files of the vLLM package in the dsv41-sm80-hostkv image (commit d79c4c9),
+# relative to /usr/local/lib/python3.14/dist-packages.
+# name  path  sha256-of-original  sha256-after-patch
+dsv4_mxfp4_decode.py  vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py  cc5def4069eb4a27538606bc043f29c3220f28cff6127d367dd710dfe7b11e8e  b0d1b40c9966b8199d440f8d22a6172a2d6d63bd35aa49c5bcb80fdab282b981

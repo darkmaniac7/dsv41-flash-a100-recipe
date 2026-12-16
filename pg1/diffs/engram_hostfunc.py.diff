@@ -1,0 +1,50 @@
+PG1 prefill profile for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/common/engram_hostfunc.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv code (adapted from zebgop-ops/dsv41reap-pp), Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-15. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds VLLM_DSV41_ENGRAM_HOSTFUNC_EAGER_SYNC_DEFER (off by default; PG1 does not set it) and the flush hook
+  that model.py calls. With the variable unset the behaviour is unchanged.
+sha256 of the original file:     055c31d256068d1f9d7f521577d58ca31b0add5343a65b2e08a68dfd4eb9aecf
+sha256 of the file after patch:  ac58709484ebde97875091c3998ebd5fd8ed824e961c89e8f2fce7ebb1e49c54
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/common/engram_hostfunc.py
++++ b/vllm/models/deepseek_v41/common/engram_hostfunc.py
+@@ -81,6 +81,21 @@
+     return _env("STREAM_PER_LAYER", "0") == "1"
+ 
+ 
++# PG1 patch (2026-12-15): VLLM_DSV41_ENGRAM_HOSTFUNC_EAGER_SYNC_DEFER=1 keeps the EAGER_SYNC guarantee (all
++# Engram rows are staged before any decoder-layer work is queued) but waits once after every Engram layer has launched,
++# so with STREAM_PER_LAYER=1 the per-layer host lookups run concurrently instead of back to back.
++_DEFERRED_DONE: list = []
++
++
++def defer_eager_sync() -> bool:
++    return _env("EAGER_SYNC_DEFER", "0") == "1"
++
++
++def flush_deferred_eager_sync() -> None:
++    while _DEFERRED_DONE:
++        _DEFERRED_DONE.pop(0).synchronize()
++
++
+ class _Work(ctypes.Structure):
+     # Mirror of ers_work in engram_rowstore.cpp (sizeof == 40).
+     _fields_ = [
+@@ -997,7 +1012,10 @@
+         if not capturing:
+             self._last_done = done_ev
+         if T and self._eager_sync and not _capturing():
+-            done_ev.synchronize()
++            if defer_eager_sync():  # PG1 patch: sync after all layers launched (lookups run concurrently)
++                _DEFERRED_DONE.append(done_ev)
++            else:
++                done_ev.synchronize()
+         if self._verify_every > 0 and T and not _capturing():
+             self._calls += 1
+             if self._calls % self._verify_every == 0:

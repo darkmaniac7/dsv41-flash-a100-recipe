@@ -8,10 +8,12 @@ Optionally it serves the [OpenUncensored](https://huggingface.co/OpenUncensored/
 of the model, either as a 1.7 GB overlay on top of the official checkpoint or as a
 [full checkpoint](https://huggingface.co/darkmaniac7/DeepSeek-V4.1-Flash-1214-OpenUncensored) that is ready to serve.
 
-**Latest change** ([CHANGELOG](CHANGELOG.md)): 2026-12-15, [F4 drafter upgrade](#drafter-upgrade-f4), now the default:
-+6.4% single-stream decode with the engine's `decode.py`, +16-20% on edits, rewrites and data transforms, no retraining.
+**Latest changes** ([CHANGELOG](CHANGELOG.md)), all 2026-12-15 and now defaults:
+[PG1 prefill profile](#faster-prefill-pg1): cold prefill 10.3K tokens/s at 100K and 9.3K at 512K (+15% / +13.5%);
+[m16 router fix](#router-fix-for-9-16-rows-m16): exact, -0.16 to -0.27 ms per step at 9-16 rows per step;
+[F4 drafter upgrade](#drafter-upgrade-f4): +6.4% single-stream decode, +16-20% on edits, rewrites and data transforms.
 
-This repository contains no engine code apart from four small diffs (F4). The engine is
+This repository contains no engine code apart from small diffs against seven engine files (F4, m16, PG1). The engine is
 [domrockt/dsv41-sm80-hostkv](https://github.com/domrockt/dsv41-sm80-hostkv) at commit `d79c4c9`, built unmodified from its
 Dockerfile on the pinned base image of [canoziia/vllm-sm80](https://github.com/canoziia/vllm-sm80). What this repository adds:
 
@@ -20,7 +22,7 @@ Dockerfile on the pinned base image of [canoziia/vllm-sm80](https://github.com/c
 | [`serve.sh`](serve.sh), [`serve.env.example`](serve.env.example) | launcher: hardened `docker run`, Engram warm-up, health wait; one replica by default, a second one for 8 GPUs |
 | [`haproxy.cfg`](haproxy.cfg) | optional front door: client allow-list, admin route blocked; "balance first" over two replicas on 8 GPUs |
 | [`build_ou_view.py`](build_ou_view.py), [`ou-index-delta.json`](ou-index-delta.json) | builds the OpenUncensored model view; can also recompute the overlay from public inputs |
-| [`f4/`](f4) | F4 drafter upgrade: four diffs against engine files, their MANIFEST, and `build_f4_patches.sh` |
+| [`build_engine_patches.sh`](build_engine_patches.sh), [`f4/`](f4), [`m16/`](m16), [`pg1/`](pg1) | the serving changes F4, m16 and PG1: diffs against engine files with their MANIFESTs, and the script that builds the patched files from your engine image |
 | [`systemd/dsv41-replica@.service`](systemd/dsv41-replica@.service) | example unit, one instance per replica |
 | [`bench/`](bench/README.md) | how the numbers below were measured |
 | [`CHANGELOG.md`](CHANGELOG.md) | dated list of serving changes |
@@ -50,18 +52,23 @@ of them, all under one CPU socket, measured on 2026-12-15 at a 300 W power limit
 
 **Decode, tokens per second**
 
-| | Stock, K5, one replica (4 GPUs) | OU, K5, one replica (4 GPUs) | OU, F4, one replica (4 GPUs) ¹ |
-|---|---:|---:|---:|
-| Engine's `bench/decode.py`, 1 stream x 512 tokens | 524-525 | 510-513 | 539 |
-| Same, mean of its 4 code prompts (Python / Go / Rust / TypeScript) | 485.5 | 460.5 | 467.3 |
-| Same, 16 streams x 256 tokens, total | 1,666 | 1,879 | 1,803 |
-| 1 user: count to 200 / short Python function / hash-map explanation | 648 / 484 / 308 | 638 / 445 / 345 | 656 / 430 / 313 |
-| 8 users at once, count to 200, total | 2,080 | 2,066 | 1,992 |
+| | Stock, K5, one replica (4 GPUs) | OU, K5, one replica (4 GPUs) | OU, F4, one replica (4 GPUs) ¹ | OU, F4 + m16 + PG1 (current defaults), one replica (4 GPUs) ² |
+|---|---:|---:|---:|---:|
+| Engine's `bench/decode.py`, 1 stream x 512 tokens | 524-525 | 510-513 | 539 | 547.6 |
+| Same, mean of its 4 code prompts (Python / Go / Rust / TypeScript) | 485.5 | 460.5 | 467.3 | 475.3 |
+| Same, 16 streams x 256 tokens, total | 1,666 | 1,879 | 1,803 | 1,846 |
+| 1 user: count to 200 / short Python function / hash-map explanation | 648 / 484 / 308 | 638 / 445 / 345 | 656 / 430 / 313 | not measured |
+| 8 users at once, count to 200, total | 2,080 | 2,066 | 1,992 | not measured |
 
-K5 = the engine's original 5-token drafting, which produced the first two columns. F4 = the
-[drafter upgrade](#drafter-upgrade-f4), now the default in `serve.sh`.
-¹ F4 was measured later, on the server's other quad, back to back with K5 in the same window; K5 measured 507 / 448.4 /
-1,814 / 625 / 434 / 336 / 2,053 there. Compare the F4 column with those, not with the K5 columns of this table.
+K5 = the engine's original 5-token drafting, which produced the first two columns. F4, m16 and PG1 are the later serving
+changes ([F4](#drafter-upgrade-f4), [m16](#router-fix-for-9-16-rows-m16), [PG1](#faster-prefill-pg1)), all now defaults in
+`serve.sh`. Each was measured in its own window, back to back with the setup before it; compare a column with its
+same-window baseline in the footnote, not with the other columns.
+¹ F4 was measured on the server's other quad, back to back with K5; K5 measured 507 / 448.4 / 1,814 / 625 / 434 / 336 /
+2,053 there.
+² Measured with F4 and the PG1 prefill profile, back to back with the prefill profile switched to stock
+(539.6 / 468.0 / 1,798 there). The m16 router fix was not yet in that launcher, and it does not touch these rows: one stream verifies 8 rows per step and 16
+streams more than 16.
 
 Decode speed depends on the text: the engine drafts 5 tokens per step (7 with F4; DSpark speculative decoding), and predictable
 output (counting is the extreme case) accepts more of the drafts than free prose does. The last two rows use the three
@@ -69,15 +76,20 @@ prompts of a public decode benchmark, see [bench/README.md](bench/README.md).
 
 **Cold prefill** (nothing cached; tokens per second = prompt tokens / time to first token)
 
-| Prompt | Speed, one replica (4 GPUs) | Needle test |
-|---|---:|---|
-| 102K-106K tokens (engine's `bench/prefill.py`) | 8,300-9,200 | |
-| 115K tokens | 5,646 | found |
-| 512K tokens | 6,557 | found |
-| 907,876 tokens | 3,697 | found |
+| Prompt | Initial release (K5, stock prefill), one replica (4 GPUs) | Current defaults (F4 + m16 + PG1), one replica (4 GPUs) ³ | Needle test |
+|---|---:|---:|---|
+| 102K-106K tokens (engine's `bench/prefill.py`) | 8,300-9,200 | **10,294-10,346** | |
+| 115K tokens | 5,646 | not measured | found |
+| 512K tokens | 6,557 | **9,271** | found |
+| About 1M tokens (907,876 in the first column) | 3,697 | 7,734 ⁴ | found |
 
 The first two rows come from different scripts and prompt text, so their speeds are not comparable with each other. The
-115K, 512K and 908K rows were measured with stock weights; the edit does not change the amount of computation.
+first column's long-prompt rows were measured with stock weights (the edit does not change the amount of computation) on
+an earlier setup whose Engram tables sat on a SATA SSD, held in the page cache.
+³ OpenUncensored weights, Engram tables on NVMe. Same window, prefill profile switched to stock: 8,918-8,985 at 100K and
+8,168 at 512K, so PG1 adds +15% and +13.5%. The 100K values are the second and third runs after the engine start; the first
+prefill after a start is always slower (9,005 here).
+⁴ PG1 measured in an earlier window with K5 drafting (6,905 with the stock prefill profile there, +12%).
 
 **Quality of the OU overlay on this engine, against stock** (reduced eval sets; sizes in the first column)
 
@@ -157,6 +169,92 @@ faster without it.
 That is within about twice the run-to-run noise and is being checked. If your traffic is mostly short chat,
 `SPEC_PROFILE=k5` is the fallback.
 
+## Router fix for 9-16 rows (m16)
+
+*Added 2026-12-15; the default since then (`ROUTER_PROFILE=m16`). `ROUTER_PROFILE=stock` returns to the engine's router.*
+
+**What it does.** Every MoE layer starts with the router: a small matrix product against the gate weights, the choice of
+the top 6 experts per row, and an "align" step that groups the rows by expert for the expert kernels. The engine fuses
+all three into one kernel. Up to 8 rows per decode step that kernel is very fast; from 9 to 16 rows it switches to a
+variant whose fused align step costs more than it saves. With m16, steps of 9 to 16 rows use the engine's own two-kernel
+router path (gate product and top-k) followed by its regular align kernel. The top-k kernel is the one the engine already
+uses for larger batches, so the chosen experts and their weights are the same, bit for bit. Steps of 1 to 8 and of more
+than 16 rows are untouched. One patched file, 4 added lines ([`m16/diffs/`](m16/diffs)), switched on by
+`VLLM_DSV41_ROUTER_M16_NOALIGN=1`.
+
+**Measured** (one replica, decode step time with the draft width forced to the row count, one request, prompt processing
+included; milliseconds per step):
+
+| Rows per step | Router as shipped | m16 |
+|---:|---:|---:|
+| 8 | 13.67 | 13.74 (path unchanged; run-to-run noise) |
+| 9 | 14.14 (repeat 14.06) | 13.90 |
+| 12 | 14.77 | 14.50 |
+| 16 | 15.85 | 15.61 |
+
+So -0.16 to -0.27 ms per step at 9 to 16 rows; the extra cost of the 9th row drops from 0.47 to 0.16 ms. **Exact:** on 24
+greedy prompts at 8, 9, 12 and 16 rows per step the generated text was identical with and without m16 (24/24 each), as
+was the shipped router against a repeat of itself.
+
+**Expected effect** (estimated from the step times above, not measured end to end): about +1.5% throughput for two
+concurrent requests with F4 (16 verify rows per step), +1 to +2% for draft blocks of 9 to 16 rows. No change for one
+request with F4 (8 rows per step) or for three or more requests (more than 16 rows already use the two-kernel path).
+
+## Faster prefill (PG1)
+
+*Added 2026-12-15; the default since then (`PREFILL_PROFILE=pg1`). `x1` = the NCCL settings and 16 reader threads only,
+without patched files; `stock` = the engine as shipped.*
+
+PG1 targets servers whose GPUs sit directly on the CPU's PCIe root complex, without a PCIe switch between them
+(`nvidia-smi topo -m` shows `NODE`, `PHB` or `SYS` between the GPUs rather than `PIX` or `PXB`). It changes no weights and
+no math; it moves the same data along faster paths.
+
+1. **GPU-to-GPU copies in NCCL.** On a root-complex box NCCL decides that peer-to-peer copies are not worth it and quietly
+   sends every collective through host shared memory (GPU -> host RAM -> GPU). PG1 sets
+   `NCCL_P2P_LEVEL=SYS NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4`, so NCCL copies directly between the cards. In prefill this
+   speeds up the embedding all-reduce, the layer-19/20 all-reduce and the Engram all-gathers.
+2. **Pairwise Engram all-to-all.** With peer-to-peer on, a 4-way all-to-all (every card sending to the other three at
+   once) collapses on the root complex. PG1 exchanges in three rounds of pairs instead (card r with r XOR 1, then r XOR 2,
+   then r XOR 3): same bytes, same layout, bit-identical result. Patched file: `model.py`, switched on by
+   `VLLM_DSV41_PG_ENGRAM_A2A=pairwise` ([`pg1/diffs/`](pg1/diffs); the second diff only adds an unused, off-by-default
+   option and a no-op hook that `model.py` calls).
+3. **32 Engram reader threads** (`VLLM_DSV41_ENGRAM_HOSTFUNC_THREADS=32`, default 8), so the GPUs wait less for Engram rows
+   at the start of each prefill chunk.
+
+**Measured**, one replica, OpenUncensored weights, Engram tables in the page cache, each window back to back on the same
+cards (tokens per second; prefill runs 2 and 3 count, the first prefill after a start is always about 8% slower):
+
+| | Stock prefill | x1 | PG1 |
+|---|---:|---:|---:|
+| K5 window: cold prefill ~100K, runs 2-3 | 8,660 / 8,749 | 9,330 / 9,303 | 10,266 / 10,461 |
+| K5 window: 512K, needles 3/3 | 8,041 | 8,536 | 9,226 |
+| K5 window: about 1M, needles 3/3 | 6,905 (145 s) | 7,353 (136 s) | 7,734 (129 s) |
+| K5 window: decode 1 stream / 16 streams total | 507.2 / 1,817 | 515.1 / 1,823 | 514.0 / 1,852 |
+| F4 window: cold prefill ~100K, runs 2-3 | 8,918 / 8,985 | | 10,294 / 10,346 |
+| F4 window: 512K, needles 3/3 | 8,168 | | 9,271 |
+| F4 window: decode 1 stream / 4 code prompts / 16 streams | 539.6 / 468.0 / 1,798 | | 547.6 / 475.3 / 1,846 |
+
+PG1 gains +15% (F4 window) to +19% (K5 window) at 100K, +13.5% to +15% at 512K and +12% at 1M. Decode does not regress
+(+1.3% to +2.7%, within the usual boot-to-boot spread). Drift against the stock reference stays the same (KL 0.0171 per token with and without PG1).
+
+### NCCL on root-complex boxes (applies to any NCCL workload)
+
+- **Check what NCCL really uses.** Run once with `NCCL_DEBUG=INFO` and look for `via SHM/direct` (through host memory)
+  versus `via P2P/CUMEM` or `via P2P/IPC` (direct between GPUs).
+- Collective micro-benchmarks on our four cards (torch.distributed, 4 processes):
+
+  | NCCL setting | all-reduce 40 MiB | all-gather 12 MiB | reduce-scatter 40 MiB | all-to-all 50 MiB |
+  |---|---:|---:|---:|---:|
+  | default (fell back to SHM) | 16.2 ms | 9.2 ms | 8.0 ms | 10.2 ms |
+  | `NCCL_P2P_LEVEL=SYS NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4` | 2.7 ms | 1.7 ms | 1.4 ms | 20.0 ms |
+  | same, all-to-all done as 3 pairwise rounds | | | | 2.8 ms |
+
+- **4-way all-to-all collapses over P2P** on a root complex (10 ms -> 20 ms): exchange in pairwise rounds instead.
+- **Do not use `NCCL_P2P_USE_CUDA_MEMCPY=1`.** It gave the best raw all-to-all in the micro-benchmark (6.3 ms), but the
+  serving engine hung during start-up with it (NCCL kernels spinning, no progress).
+- We measured PG1 only on a root-complex box. On a box with a PCIe switch NCCL may already copy peer to peer; check with
+  `NCCL_DEBUG=INFO`, and compare `pg1`, `x1` and `stock` there.
+
 ## Quick start (one quad)
 
 **1. Get the checkpoint** (MIT license). The numbers above used revision `8108c1f477ea07125394e8be834696f6f9b13cfe`.
@@ -183,15 +281,17 @@ The Dockerfile pins the base image `ghcr.io/canoziia/vllm-sm80@sha256:048c1bfe5d
 checks every patched file against its expected checksum and runs the engine's CPU self-tests; the build fails if any of that
 fails.
 
-Then build the four [F4](#drafter-upgrade-f4) engine files once (from the recipe's directory). The script copies the
-originals out of the image (the container is never started), checks their sha256, applies the diffs in `f4/diffs/` and
-writes `f4/out/`, which `serve.sh` mounts read-only:
+Then build the patched engine files of the three serving changes once ([F4](#drafter-upgrade-f4),
+[m16](#router-fix-for-9-16-rows-m16), [PG1](#faster-prefill-pg1); from the recipe's directory). The script copies the
+originals out of the image (the container is never started), checks their sha256, applies the diffs and writes
+`f4/out/`, `m16/out/` and `pg1/out/`, which `serve.sh` mounts read-only:
 
 ```bash
-f4/build_f4_patches.sh --image dsv41-sm80-hostkv:d79c4c9
+./build_engine_patches.sh --image dsv41-sm80-hostkv:d79c4c9
 ```
 
-Skip this and set `SPEC_PROFILE=k5` in `serve.env` to run the engine exactly as shipped.
+Skip this and set `SPEC_PROFILE=k5 ROUTER_PROFILE=stock PREFILL_PROFILE=stock` in `serve.env` to run the engine exactly as
+shipped.
 
 **3. Write the Engram tables once** with the engine's script, with four shards (one per GPU of the replica):
 
@@ -245,6 +345,9 @@ Pick one:
   replica keeps about 2.6M tokens of KV cache on its GPUs. The engine accepts up to 20 requests at once, with CUDA graphs
   for 1, 2, 4, 8, 16 and 20 of them. Drafting: 7 tokens per step with the [F4 drafter upgrade](#drafter-upgrade-f4)
   (`SPEC_PROFILE=f4`, the default), 5 with `SPEC_PROFILE=k5` (the engine as shipped).
+- **Serving profiles.** `SPEC_PROFILE` (f4 | k5), `ROUTER_PROFILE` (m16 | stock) and `PREFILL_PROFILE` (pg1 | x1 | stock)
+  are independent; the defaults are f4, m16 and pg1. Each patched profile mounts its files read-only and checks them
+  against their MANIFEST at every start.
 - **RAM tier: 24 GiB per replica** (the engine's default is 48). Finished KV blocks are kept in RAM and copied back when
   a conversation returns. 24 GiB leaves room for two replicas plus the Engram tables on a 377 GB host
   ([Scale-out](#scale-out-8-gpus)); on a single quad with RAM to spare you can raise `RAM_TIER_GIB`.
@@ -388,9 +491,13 @@ turn went to the other replica: check that HAProxy uses `balance first` with `ma
 **The OU view loads, but the model behaves like stock.** The overlay must be listed in the view's index and must sort
 after the shards; rebuild the view with `build_ou_view.py` and do not enable multi-threaded or shuffled weight loading.
 
-**`SPEC_PROFILE=f4 needs the F4 engine files`, or `build_f4_patches.sh` reports a sha256 mismatch.** Build the files with
-`f4/build_f4_patches.sh --image <your engine image>`. A mismatch on the originals means the image is not the one built from
-commit `d79c4c9`; the diffs fit only that version. Until then, `SPEC_PROFILE=k5` runs without them.
+**`the f4 / m16 / pg1 profile needs its engine files`, or `build_engine_patches.sh` reports a sha256 mismatch.** Build the
+files with `./build_engine_patches.sh --image <your engine image>`. A mismatch on the originals means the image is not the
+one built from commit `d79c4c9`; the diffs fit only that version. Until then, `SPEC_PROFILE=k5`, `ROUTER_PROFILE=stock`
+and `PREFILL_PROFILE=stock` run without them.
+
+**The engine hangs at start-up with NCCL kernels spinning.** Remove `NCCL_P2P_USE_CUDA_MEMCPY=1` if you set it (see
+[PG1](#faster-prefill-pg1)). If it hangs with `PREFILL_PROFILE=pg1` on your topology, try `x1`, then `stock`.
 
 **Images by URL are rejected with HTTP 400.** Intended: send images inline as `data:` URLs, or set
 `--allowed-media-domains` (via `EXTRA_ARGS`) to the domains you trust.

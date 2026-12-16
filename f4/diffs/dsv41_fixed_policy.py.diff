@@ -13,7 +13,7 @@ What changed:
   Off unless VLLM_DSV41_EXT_K > 5.
 sha256 of the original file:     7de92f87d8a76d4ab48d2c68917f3836bb92ee21603ee16314ee40a36facad11
 sha256 of the file after patch:  eebadd79da93e7bd140146a5644ce3759dfd8007ba3c6443526639c4bcc764d3
-Apply with: patch -p1 (paths relative to the site-packages directory), or use ../build_f4_patches.sh.
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
 
 --- a/vllm/v1/core/sched/dsv41_fixed_policy.py
 +++ b/vllm/v1/core/sched/dsv41_fixed_policy.py

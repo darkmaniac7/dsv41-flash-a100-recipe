@@ -10,7 +10,7 @@ What changed:
   tier can ask for widths 6..N.
 sha256 of the original file:     81bc6aca4b4f820c1dcc1ecc256069392cda9271c4c1407e515f2137672ef7ea
 sha256 of the file after patch:  e324196dfdb72f8f230f1f30385f4171719b0d9ad13c224e93139048c9be3d23
-Apply with: patch -p1 (paths relative to the site-packages directory), or use ../build_f4_patches.sh.
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
 
 --- a/vllm/v1/core/sched/dsv41_measured_policy.py
 +++ b/vllm/v1/core/sched/dsv41_measured_policy.py

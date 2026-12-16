@@ -9,9 +9,16 @@
 #   serve.sh warm              read the Engram tables into the page cache
 #   serve.sh dry-run [r1|r2]   print the docker command, start nothing
 #
-#   SPEC_PROFILE=f4 (default): F4 drafter upgrade, 7-token drafts with the two-tier width policy and the prefix-causal
-#   draft block; needs the four engine files built once by f4/build_f4_patches.sh (mounted read-only, sha256-checked
-#   at every start). SPEC_PROFILE=k5: the engine as shipped, 5-token drafts. See CHANGELOG.md.
+# Profiles (see CHANGELOG.md). Patched engine files are built once by ./build_engine_patches.sh, mounted read-only and
+# checked against their MANIFEST.sha256 at every start:
+#   SPEC_PROFILE=f4 (default)     F4 drafter upgrade: 7-token drafts, two-tier width policy, prefix-causal draft block
+#               =k5               the engine as shipped, 5-token drafts
+#   ROUTER_PROFILE=m16 (default)  router fix for 9-16 rows per step (exact)
+#                 =stock          the engine's router as shipped
+#   PREFILL_PROFILE=pg1 (default) NCCL P2P across the PCIe root complex, pairwise Engram all-to-all, 32 Engram reader
+#                                 threads (one patch set)
+#                  =x1            the NCCL settings and 16 reader threads only, no patched files
+#                  =stock         the engine as shipped
 #
 # Settings come from the environment, or from the file named by SERVE_ENV (default: serve.env next to this script).
 # See serve.env.example. The engine command line follows build_command() in the engine's scripts/launch.sh with
@@ -51,7 +58,11 @@ PIN_DEVICES=${PIN_DEVICES:-1}
 API_KEY_FILE=${API_KEY_FILE:-}
 PUBLISH_ADDR=${PUBLISH_ADDR:-127.0.0.1}
 SPEC_PROFILE=${SPEC_PROFILE:-f4}
+ROUTER_PROFILE=${ROUTER_PROFILE:-m16}
+PREFILL_PROFILE=${PREFILL_PROFILE:-pg1}
 F4_DIR=${F4_DIR:-$HERE/f4/out}
+M16_DIR=${M16_DIR:-$HERE/m16/out}
+PG1_DIR=${PG1_DIR:-$HERE/pg1/out}
 [ "$PUBLISH_ADDR" = localhost ] && PUBLISH_ADDR=127.0.0.1
 START_TIMEOUT_S=${START_TIMEOUT_S:-3600}
 EXTRA_ENV=${EXTRA_ENV:-}
@@ -83,9 +94,19 @@ check_settings() {
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not found (build it from the engine repository)"
   [ -z "$API_KEY_FILE" ] || [ -r "$API_KEY_FILE" ] || die "API_KEY_FILE=$API_KEY_FILE is not readable"
   case $SPEC_PROFILE in
-    f4) [ -f "$F4_DIR/MANIFEST.sha256" ] || die "SPEC_PROFILE=f4 needs the F4 engine files in $F4_DIR: run f4/build_f4_patches.sh once (or set SPEC_PROFILE=k5)" ;;
+    f4) need_set "$F4_DIR" f4 SPEC_PROFILE=k5 ;;
     k5) ;;
     *) die "SPEC_PROFILE must be f4 or k5" ;;
+  esac
+  case $ROUTER_PROFILE in
+    m16) need_set "$M16_DIR" m16 ROUTER_PROFILE=stock ;;
+    stock) ;;
+    *) die "ROUTER_PROFILE must be m16 or stock" ;;
+  esac
+  case $PREFILL_PROFILE in
+    pg1) need_set "$PG1_DIR" pg1 PREFILL_PROFILE=x1 ;;
+    x1 | stock) ;;
+    *) die "PREFILL_PROFILE must be pg1, x1 or stock" ;;
   esac
   case $PUBLISH_ADDR in
     127.0.0.1) ;;
@@ -127,15 +148,19 @@ device_args() {
   done
 }
 
-# F4: check the patched engine files against their MANIFEST and mount them read-only over the image's copies
-F4_SITE=/usr/local/lib/python3.14/dist-packages
-f4_mounts() {
+# Patched engine files: check them against their MANIFEST and mount them read-only over the image's copies
+PATCH_SITE=/usr/local/lib/python3.14/dist-packages
+need_set() {   # DIR SET FALLBACK
+  [ -f "$1/MANIFEST.sha256" ] ||
+    die "the $2 profile needs its engine files in $1: run ./build_engine_patches.sh once (or set $3)"
+}
+patch_mounts() {   # DIR SET
   local _sha name _arrow rel
-  ( cd "$F4_DIR" && grep -v '^#' MANIFEST.sha256 | awk 'NF {print $1"  "$2}' | sha256sum --quiet -c - ) ||
-    die "the F4 engine files in $F4_DIR do not match their MANIFEST.sha256 (rebuild with f4/build_f4_patches.sh)"
+  ( cd "$1" && grep -v '^#' MANIFEST.sha256 | awk 'NF {print $1"  "$2}' | sha256sum --quiet -c - ) ||
+    die "the $2 engine files in $1 do not match their MANIFEST.sha256 (rebuild with ./build_engine_patches.sh $2)"
   while read -r _sha name _arrow rel _; do
-    [ -n "$rel" ] && printf '%s\n' -v "$(readlink -f "$F4_DIR/$name"):$F4_SITE/$rel:ro"
-  done < <(grep -v '^#' "$F4_DIR/MANIFEST.sha256")
+    [ -n "$rel" ] && printf '%s\n' -v "$(readlink -f "$1/$name"):$PATCH_SITE/$rel:ro"
+  done < <(grep -v '^#' "$1/MANIFEST.sha256")
 }
 
 build_command() {
@@ -143,6 +168,12 @@ build_command() {
   m=$(readlink -f "$MODEL_DIR")
   G=$(capture_sizes "$MAX_NUM_SEQS")
   if [ "$SPEC_PROFILE" = f4 ]; then nspec=7; penv=(VLLM_DSV41_EXT_K=7 VLLM_DSPARK_CAUSAL_PREFIX=5); fi
+  if [ "$ROUTER_PROFILE" = m16 ]; then penv+=(VLLM_DSV41_ROUTER_M16_NOALIGN=1); fi
+  case $PREFILL_PROFILE in
+    pg1) penv+=(NCCL_P2P_LEVEL=SYS NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4 VLLM_DSV41_ENGRAM_HOSTFUNC_THREADS=32
+           VLLM_DSV41_PG_ENGRAM_A2A=pairwise) ;;
+    x1) penv+=(NCCL_P2P_LEVEL=SYS NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4 VLLM_DSV41_ENGRAM_HOSTFUNC_THREADS=16) ;;
+  esac
   local args=("/models/$(basename "$m")" --host=0.0.0.0 "--port=$PORT" --sse-keep-alive-interval=15
     "--served-model-name=$SERVED_MODEL_NAME" --trust-remote-code --disable-custom-all-reduce --dtype=bfloat16
     --tensor-parallel-size=4 --decode-context-parallel-size=1 --pipeline-parallel-size=1
@@ -189,10 +220,16 @@ build_command() {
   while read -r root; do
     [ -n "$root" ] && RUN+=(-v "$root:$root:ro")
   done < <(link_roots)
-  if [ "$SPEC_PROFILE" = f4 ]; then
-    local mnts; mnts=$(f4_mounts) || exit 1
+  local pset dir mnts
+  for pset in f4 m16 pg1; do
+    case $pset in
+      f4) [ "$SPEC_PROFILE" = f4 ] || continue; dir=$F4_DIR ;;
+      m16) [ "$ROUTER_PROFILE" = m16 ] || continue; dir=$M16_DIR ;;
+      pg1) [ "$PREFILL_PROFILE" = pg1 ] || continue; dir=$PG1_DIR ;;
+    esac
+    mnts=$(patch_mounts "$dir" "$pset") || exit 1
     [ -n "$mnts" ] && mapfile -t -O "${#RUN[@]}" RUN <<<"$mnts"
-  fi
+  done
   RUN+=(-v "$m:/models/$(basename "$m"):ro" -v "$CACHE:/root/.cache" -v "$(readlink -f "$ENGRAM_DIR"):/engram-shm:ro"
     "$IMAGE" "${args[@]}")
 }
@@ -226,7 +263,7 @@ start() {
   fi
   log "power limit of GPUs $GPUS: $(nvidia-smi -i "$GPUS" --query-gpu=power.limit --format=csv,noheader,nounits | tr '\n' ' ')"
   "${RUN[@]}" >/dev/null || { log "FAIL: docker run"; exit 1; }
-  log "started $NAME ($MODEL_DIR, $IMAGE, spec=$SPEC_PROFILE) on GPUs $GPUS, $PUBLISH_ADDR:$PORT (harden=$HARDEN, pin_devices=$PIN_DEVICES)"
+  log "started $NAME ($MODEL_DIR, $IMAGE, spec=$SPEC_PROFILE, router=$ROUTER_PROFILE, prefill=$PREFILL_PROFILE) on GPUs $GPUS, $PUBLISH_ADDR:$PORT (harden=$HARDEN, pin_devices=$PIN_DEVICES)"
   local t0 url; t0=$(date +%s); url="http://$(local_addr):$PORT/health"
   until curl -sf -m 5 "$url" >/dev/null; do
     [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ] || { log "FAIL: container exited (docker logs $NAME)"; exit 1; }
@@ -258,5 +295,5 @@ case $CMD in
   status) status "$R" ;;
   warm) warm ;;
   dry-run) replica "$R"; check_settings; build_command; printf '%q ' "${RUN[@]}"; echo ;;
-  *) sed -n 2,16p "$0"; exit 2 ;;
+  *) sed -n 2,23p "$0"; exit 2 ;;
 esac

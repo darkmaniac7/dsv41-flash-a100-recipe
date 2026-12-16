@@ -52,6 +52,15 @@ prompts in three groups (8 prose, 3 chat, 3 developer tasks), once at T=0 and tw
 over decode time per group. Quality: KL divergence (top 5) of the next-token distributions along the shared part of the
 greedy outputs of 64 prompts, and GSM8K-80 and HumanEval-80 as in the main table, one request at a time.
 
+## m16 and PG1
+
+- **m16:** decode step time with the draft width forced to 8, 9, 12 and 16 rows (a build with a long draft block and
+  adaptive verification off), 24 greedy prompts x 128 tokens per width, one request; exactness = identical generated text
+  with and without the fix on the same prompts.
+- **PG1:** the engine's `prefill.py` (three cold runs at 102K-106K tokens; the first run after an engine start is left
+  out of the comparison), the needle prompts below at 512K and about 1M tokens, `decode.py` at 1 and 16 streams, and the
+  KL check of the quality table, each with the prefill profile switched between stock, x1 and pg1 in one window.
+
 ## Long prompts and needles
 
 Prompts of 115K, 512K and 907,876 tokens of real text files with three passphrases ("needles") placed at 10%, 50% and 90%

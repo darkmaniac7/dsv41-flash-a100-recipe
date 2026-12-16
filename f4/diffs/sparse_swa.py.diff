@@ -11,7 +11,7 @@ What changed:
   P unset or 0 = unchanged behaviour.
 sha256 of the original file:     a05cec95b792cea9c25b45fd7f236092b1349163e4f2920c42326c203b59335b
 sha256 of the file after patch:  16134cc3873131cb859ebc418453bc7361bf989b6681c769f8656eda848657d1
-Apply with: patch -p1 (paths relative to the site-packages directory), or use ../build_f4_patches.sh.
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
 
 --- a/vllm/v1/attention/backends/mla/sparse_swa.py
 +++ b/vllm/v1/attention/backends/mla/sparse_swa.py

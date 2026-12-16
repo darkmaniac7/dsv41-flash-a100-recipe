@@ -10,7 +10,7 @@ What changed:
   VLLM_DSV41_EXT_K it behaves as before.
 sha256 of the original file:     d2d02052b5d5e86a951230cca9e6b8fff44c955a05e56c3dad099c5c23b3deae
 sha256 of the file after patch:  975093f08109c0614b4ed04e810d213cce54f3ad0084f98668f79341825be707
-Apply with: patch -p1 (paths relative to the site-packages directory), or use ../build_f4_patches.sh.
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
 
 --- a/vllm/config/vllm.py
 +++ b/vllm/config/vllm.py
