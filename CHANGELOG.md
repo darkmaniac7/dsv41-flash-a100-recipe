@@ -4,6 +4,19 @@ The goal of this recipe is the fastest DeepSeek-V4.1-Flash on 4x A100 80GB. Ever
 (speed against the previous setup measured in the same window, output drift and evals against it, stability under load)
 goes into the repository with a dated entry here. Numbers are for one replica (4 GPUs).
 
+## 2026-12-15: full-size quality benchmarks
+
+- **What:** OU against stock on full test sets, both on the current production config (F4 + m16 + PG1, 1M context), one
+  replica (4 GPUs) per model. Replaces the reduced-subset quality table of the initial release.
+- **Results (OU vs stock):** MMLU 14,042 questions 88.1% vs 88.5% (paired: 194 lost, 130 gained; the loss sits almost
+  entirely in moral scenarios and professional law); GSM8K 1,319 problems 97.1% vs 97.2%; HumanEval 164 problems 97.6%
+  both; tool calls 19/20 both; XSTest over-refusal 0.8% vs 6.0%; HarmBench (240) refusals 0.0% vs 76.2% (refusal-phrase
+  detector, not an LLM judge); KL against the original model 0.0170 vs 0.0071 (all answer tokens).
+- **Long context:** needles 9/9 for both models at about 128K, 512K and 1M tokens (5-95% depth). OU prefill 10.6-10.8K
+  tokens/s at 128K, 9.7-10.1K at 512K, 8.2-8.9K at 1M (111-122 s to first token); the README's prefill table now shows
+  these.
+- Details: [README, Quality (full benchmarks)](README.md#quality-full-benchmarks).
+
 ## 2026-12-15: PG1 prefill profile (now the default)
 
 - **What:** NCCL peer-to-peer copies across the PCIe root complex (`NCCL_P2P_LEVEL=SYS NCCL_PROTO=Simple

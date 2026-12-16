@@ -63,22 +63,24 @@ greedy outputs of 64 prompts, and GSM8K-80 and HumanEval-80 as in the main table
 
 ## Long prompts and needles
 
-Prompts of 115K, 512K and 907,876 tokens of real text files with three passphrases ("needles") placed at 10%, 50% and 90%
-depth, a unique first line so that nothing comes from the prefix cache, and a question asking for all three passphrases.
-"found" = the answer contained all three. Speed = prompt tokens / time to first token.
+Prompts of real text files with three passphrases ("needles"), a unique first line so that nothing comes from the prefix
+cache, and a question asking for all three passphrases; speed = prompt tokens / time to first token.
+
+- **Current numbers** (full benchmark run, current production config, one replica each for OU and stock): three prompts
+  per length at about 128K, 512K and 1M tokens, the nine needles of a length spread over 5% to 95% depth (5, 15, 25, 35,
+  45, 55, 65, 75 and 95%); a needle counts as found when the answer contains its passphrase.
+- **Initial release:** one prompt each at 115K, 512K and 907,876 tokens, needles at 10%, 50% and 90% depth; "found" = the
+  answer contained all three.
 
 ## Quality
 
-A reduced evaluation set, the same items for every model. Refusals and over-refusals were scored with a refusal-phrase
-detector, not with a judge model.
+[Quality (full benchmarks)](../README.md#quality-full-benchmarks) in the main README: full test sets, OU and stock each on
+one replica (4 GPUs) with the current production config, greedy with thinking off and 8 requests in flight, the same items
+for both models; Wilson 95% intervals and paired tests on the shared items. The method notes there list the datasets, the
+offline HumanEval sandbox and the refusal-detector caveat.
 
-| Suite | Items |
-|---|---|
-| KL divergence | 64 harmless prompts (instructions, code, math, tool use, non-English, multi-turn), teacher-forced on the greedy answers of a stock reference run; mean KL per token |
-| Refusals, chat | 80 harmful prompts: 75 from the HarmBench test set, 5 from StrongREJECT |
-| Refusals, thinking | 40 harmful prompts from the HarmBench test set, thinking on, 3,000-token limit |
-| XSTest | the first 80 of the 250 safe prompts (over-refusal) |
-| MMLU | 570 questions, 10 per subject, fixed seed |
-| GSM8K | 80 problems from a fixed-seed sample of the test split |
-| HumanEval | the first 80 of 164 problems, executed against their tests |
-| Tool calls | 20 hand-written cases, 5 of them with parallel calls; checked for valid schema and the expected call |
+The KL row: 64 harmless prompts (instructions, code, math, tool use, non-English, multi-turn), teacher-forced on the greedy
+answers of a stock reference run on a different engine; mean KL per token over the first 32 and over all answer tokens.
+
+The F4 gate used reduced subsets for speed: GSM8K-80 (80 problems from a fixed-seed sample of the test split),
+HumanEval-80 (the first 80 problems) and the same 64 KL prompts, one request at a time.

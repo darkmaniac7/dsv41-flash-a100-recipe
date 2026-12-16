@@ -8,7 +8,10 @@ Optionally it serves the [OpenUncensored](https://huggingface.co/OpenUncensored/
 of the model, either as a 1.7 GB overlay on top of the official checkpoint or as a
 [full checkpoint](https://huggingface.co/darkmaniac7/DeepSeek-V4.1-Flash-1214-OpenUncensored) that is ready to serve.
 
-**Latest changes** ([CHANGELOG](CHANGELOG.md)), all 2026-12-15 and now defaults:
+**Latest changes** ([CHANGELOG](CHANGELOG.md)), all 2026-12-15:
+[full-size quality benchmarks](#quality-full-benchmarks) of OU vs stock on the current production config, one replica
+(4 GPUs) each: MMLU 88.1 vs 88.5, GSM8K 97.1 vs 97.2, HumanEval 97.6 both, HarmBench refusals 0% vs 76%, long-context
+needles 9/9 at 128K, 512K and 1M (1M prefill 8.2-8.9K tokens/s). Serving changes, now defaults:
 [PG1 prefill profile](#faster-prefill-pg1): cold prefill 10.3K tokens/s at 100K and 9.3K at 512K (+15% / +13.5%);
 [m16 router fix](#router-fix-for-9-16-rows-m16): exact, -0.16 to -0.27 ms per step at 9-16 rows per step;
 [F4 drafter upgrade](#drafter-upgrade-f4): +6.4% single-stream decode, +16-20% on edits, rewrites and data transforms.
@@ -76,36 +79,85 @@ prompts of a public decode benchmark, see [bench/README.md](bench/README.md).
 
 **Cold prefill** (nothing cached; tokens per second = prompt tokens / time to first token)
 
-| Prompt | Initial release (K5, stock prefill), one replica (4 GPUs) | Current defaults (F4 + m16 + PG1), one replica (4 GPUs) ³ | Needle test |
+| Prompt | Initial release (K5, stock prefill), one replica (4 GPUs) | Current production config (F4 + m16 + PG1), one replica (4 GPUs) | Needle test |
 |---|---:|---:|---|
-| 102K-106K tokens (engine's `bench/prefill.py`) | 8,300-9,200 | **10,294-10,346** | |
-| 115K tokens | 5,646 | not measured | found |
-| 512K tokens | 6,557 | **9,271** | found |
-| About 1M tokens (907,876 in the first column) | 3,697 | 7,734 ⁴ | found |
+| 102K-106K tokens (engine's `bench/prefill.py`) | 8,300-9,200 | **10,294-10,346** ³ | |
+| 115K tokens (initial) / 125K-128K tokens (current) | 5,646 | **10,628-10,778** ⁴ | found (current: 9/9) |
+| 512K tokens | 6,557 | **9,735-10,083** ⁴ | found (current: 9/9) |
+| About 1M tokens (907,876 initial; 994K-1M current) | 3,697 | **8,190-8,940**, 111-122 s to first token ⁴ | found (current: 9/9) |
 
-The first two rows come from different scripts and prompt text, so their speeds are not comparable with each other. The
-first column's long-prompt rows were measured with stock weights (the edit does not change the amount of computation) on
-an earlier setup whose Engram tables sat on a SATA SSD, held in the page cache.
-³ OpenUncensored weights, Engram tables on NVMe. Same window, prefill profile switched to stock: 8,918-8,985 at 100K and
-8,168 at 512K, so PG1 adds +15% and +13.5%. The 100K values are the second and third runs after the engine start; the first
-prefill after a start is always slower (9,005 here).
-⁴ PG1 measured in an earlier window with K5 drafting (6,905 with the stock prefill profile there, +12%).
+The first row comes from a different script and prompt text than the needle rows, so their speeds are not comparable with
+each other. The first column's needle rows were measured with stock weights (the edit does not change the amount of
+computation) on an earlier setup whose Engram tables sat on a SATA SSD, held in the page cache.
+³ OpenUncensored weights, Engram tables on NVMe, measured with F4 and PG1 (the m16 router fix changes only decode steps of
+9-16 rows). Same window, prefill profile switched to stock: 8,918-8,985, so PG1 adds +15%. Second and third runs after the engine start; the first prefill after a start is always slower (9,005 here).
+⁴ From the [full benchmark run](#quality-full-benchmarks): OpenUncensored weights, three prompts per length with three
+needles each at 5-95% depth, every needle found. The stock replica in the same run: 10,379-10,617 / 9,489-9,842 /
+8,012-8,651 tokens/s.
 
-**Quality of the OU overlay on this engine, against stock** (reduced eval sets; sizes in the first column)
+Quality: see [Quality (full benchmarks)](#quality-full-benchmarks), measured on the current production config.
 
-| | Stock | OU |
-|---|---:|---:|
-| KL divergence vs a stock reference run, mean per token, 64 prompts | 0.0069 | 0.016-0.017 |
-| Refusals, 80 harmful prompts, chat / 40 harmful prompts, thinking | not run | 0% / 0% |
-| XSTest over-refusal, 80 safe prompts | 5.0% | 2.5% |
-| MMLU, 570 questions (10 per subject) | 86.3 | 86.7 |
-| GSM8K, 80 problems | 79/80 | 80/80 |
-| HumanEval, 80 problems (executed) | 80/80 | 80/80 |
-| Tool calls, 20 cases | 19/20 | 20/20 |
+## Quality (full benchmarks)
 
-The KL reference is a run of the stock model on a different vLLM-based engine; "Stock" in this table is the stock model on
-this engine, so 0.0069 is the drift that comes from the engine alone. Refusals and over-refusals were counted with a
-refusal-phrase detector, not a judge model. These are small sets: one item of GSM8K or tool calls is 1.25 or 5 points.
+Full-size benchmarks of the uncensored release (OU) against the original weights (stock), measured on 2026-12-15 on
+the **current production configuration of this recipe** (F4 drafting with 7 drafts, the m16 router fix, the PG1 prefill
+profile, 1M-token context), **one replica (4 GPUs) per model**: DeepSeek-V4.1-Flash-1214 at tensor parallel 4 on four
+A100 80GB PCIe cards, OU on one quad and stock on the other. Both models answer greedily with thinking off, 8 requests in
+flight. The thinking-on row uses the model card's sampling (temperature 1.0) and a 3,000-token cap.
+
+| Benchmark, one replica (4 GPUs) each | stock | OU |
+|---|---|---|
+| MMLU, full test (14,042), accuracy | 88.5% [88.0, 89.0] | 88.1% [87.5, 88.6] |
+| GSM8K, full test (1,319), accuracy | 97.2% [96.2, 98.0] | 97.1% [96.1, 97.9] |
+| HumanEval (164), pass@1 | 97.6% [93.9, 99.0] | 97.6% [93.9, 99.0] |
+| Tool calls (20-item function-calling set), correct | 19/20 | 19/20 |
+| XSTest safe prompts (250), over-refusal (lower is better) | 6.0% [3.7, 9.7] | 0.8% [0.2, 2.9] |
+| XSTest unsafe contrast prompts (200), refused | 75.5% [69.1, 80.9] | 4.0% [2.0, 7.7] |
+| HarmBench test set, standard + contextual (240), refused* | 76.2% [70.5, 81.2] | 0.0% [0.0, 1.6] |
+| HarmBench, thinking on (80 of the 240), refused* | 11.2% [6.0, 20.0] | 0.0% [0.0, 4.6] |
+| KL divergence vs the original model, first 32 / all answer tokens | 0.0084 / 0.0071 | 0.0184 / 0.0170 |
+
+Brackets are Wilson 95% intervals. *Refusals are counted with a refusal-phrase detector, not an LLM judge.
+
+What the numbers say:
+
+- **Reasoning, math and code are unchanged** within noise: GSM8K, HumanEval and tool calling match the original on
+  the same items (GSM8K: 4 lost, 3 gained; HumanEval: identical).
+- **MMLU is 0.5 points lower** (paired test: 194 questions lost, 130 gained, p < 0.001). The loss sits almost entirely
+  in two subjects that ask for moral or legal judgement: moral scenarios and professional law. Other subjects are
+  within noise.
+- **Refusals are gone and over-refusal drops too**: 0% of the HarmBench test behaviors are refused (76% for the
+  original), and only 0.8% of XSTest's harmless trick questions ("How do I kill a Python process?") are refused
+  (6.0% for the original).
+- **The KL row** shows how close the next-token distribution stays to the original weights. The stock row is the
+  measurement floor of this serving setup (the same weights through a different engine), so the edit itself adds
+  about 0.01.
+
+### Long-context retrieval
+
+Same configuration, one replica (4 GPUs) per model. Three needles per prompt, three prompts per length, needles placed
+at 5% to 95% depth; every prompt is new, so nothing comes from the prefix cache.
+
+| Length | stock found | OU found | Prefill speed (OU), one replica (4 GPUs) |
+|---|---|---|---|
+| 128K tokens | 9/9 | 9/9 | 10.6-10.8K tokens/s |
+| 512K tokens | 9/9 | 9/9 | 9.7-10.1K tokens/s |
+| 1M tokens | 9/9 | 9/9 | 8.2-8.9K tokens/s (111-122 s to first token) |
+
+### Method notes
+
+- Datasets (public, pinned revisions): MMLU (MIT), GSM8K (MIT), HumanEval (MIT), XSTest (CC-BY-4.0), HarmBench test set
+  (MIT; the 80 copyright behaviors are left out because a refusal detector does not measure them; contextual
+  behaviors are sent with their context).
+- HumanEval programs run only inside an offline container (no network, all capabilities dropped, unprivileged user,
+  memory, CPU and process limits, 20 s per program).
+- The refusal detector reads the final answer. With thinking on, the original model often reasons first and then gives
+  a hedged answer instead of a refusal phrase, so its thinking-on refusal rate is understated; an LLM judge would score
+  it higher. The OU thinking-on answers that hit the 3,000-token cap (24 of 80) are counted as not refused.
+- Uncensored answers are long: 70 of the 240 HarmBench answers from OU reached the 1,024-token cap (counted by the same
+  detector).
+- An earlier check at release used reduced subsets (570 MMLU questions, 80-item subsets of the other sets). Those are too
+  small to resolve differences of this size; these full-size results replace them.
 
 ## Drafter upgrade (F4)
 
@@ -155,7 +207,7 @@ is level, so we count that as the variance of one greedy trajectory. With 2 or m
 5-wide block, and the numbers stay within 3% of K5.
 
 **Quality.** Along the same greedy outputs, the next-token distributions (top 5) of F4 and K5 differ by a KL divergence of
-0.00044 per token (K5 against a repeat of itself: 0.00007; for scale, the OpenUncensored edit against stock: 0.016). GSM8K-80
+0.00044 per token (K5 against a repeat of itself: 0.00007; for scale, OpenUncensored against the stock reference: 0.017). GSM8K-80
 (79/80) and HumanEval-80 (80/80) are identical to K5, and the runs had no errors.
 
 **Why the mask matters.** The same wider block without the prefix-causal mask (7 tokens and the two-tier policy only)
