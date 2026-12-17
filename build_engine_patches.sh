@@ -4,8 +4,9 @@
 #   ./build_engine_patches.sh [--image IMAGE] [--from DIR] [--out DIR] [--skip-native] [SET ...]
 #
 #   SET            f4 (F4 drafter), m16 (router fix for 9-16 rows), pg1 (prefill profile),
-#                  v3 (v3 decode stack + native CUDA kernels), cherry (hybrid Engram prefill + stability pack);
-#                  default: all five (f4 m16 pg1 v3 cherry).
+#                  v3 (v3 decode stack + native CUDA kernels), cherry (hybrid Engram prefill + stability pack),
+#                  v4 (Tree-DSpark sampled-only + PLD k32 + static compressor rings + _dsv41_tree.so/_dsv41_pld.so);
+#                  default: all six (f4 m16 pg1 v3 cherry v4).
 #                  Each set is a directory next to this script with a MANIFEST and diffs/.
 #   --image IMAGE  engine image to take the original files from and compile native extensions inside
 #                  (default dsv41-sm80-hostkv:d79c4c9). Originals are extracted via `docker create` + `docker cp`;
@@ -13,7 +14,7 @@
 #   --from DIR     take the originals from DIR instead, a directory laid out like the image's site-packages
 #                  (DIR/vllm/config/vllm.py, ...). Combine with --skip-native if Docker is not available.
 #   --out DIR      output directory, only with a single SET (default: SET/out).
-#   --skip-native  skip compiling native .so extensions (for dry testing; v3 and cherry require native .so at runtime).
+#   --skip-native  skip compiling native .so extensions (for dry testing; v3, v4 and cherry require native .so at runtime).
 #
 # Every original is checked against the sha256 in the set's MANIFEST before patching, and every patched or extra file
 # after; on any mismatch the script stops and that set's output is not written. serve.sh bind-mounts the files from
@@ -33,12 +34,12 @@ while [ $# -gt 0 ]; do
     --from) FROM=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
     --skip-native) SKIP_NATIVE=1; shift ;;
-    -h | --help) sed -n 2,22p "$0"; exit 0 ;;
+    -h | --help) sed -n 2,23p "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) SETS+=("$1"); shift ;;
   esac
 done
-[ ${#SETS[@]} -gt 0 ] || SETS=(f4 m16 pg1 v3 cherry)
+[ ${#SETS[@]} -gt 0 ] || SETS=(f4 m16 pg1 v3 cherry v4)
 die() { echo "build_engine_patches.sh: $*" >&2; exit 1; }
 [ -z "$OUT" ] || [ ${#SETS[@]} = 1 ] || die "--out works with a single set only"
 command -v patch >/dev/null || die "the 'patch' program is required"

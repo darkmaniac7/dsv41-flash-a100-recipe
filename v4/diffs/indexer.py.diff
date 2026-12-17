@@ -1,0 +1,116 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Dispatches parallel CUDA warp-ballot tree tail masks and top-k filtering via _dsv41_tree.so inside CUDA graphs.
+sha256 of the original file:     5f5b4c1d31e9ca7c45f587c35123de26bcf6084246bca266f6496369a00cf6f9
+sha256 of the file after patch:  070de478f09a27cbde0c555a6f0ce3ec8d8206cebbb600901bfe0b828dac6504
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer.py
+@@ -488,6 +488,7 @@
+             0,
+             rows,
+             metadata.num_decodes,
++            compress_ratio=int(getattr(metadata, "_tree_compress_ratio", 1)),
+         )
+         return
+     start, end, share_rows = shard
+@@ -514,6 +515,7 @@
+             start,
+             end,
+             (end - start) * metadata.num_decodes // rows,
++            compress_ratio=int(getattr(metadata, "_tree_compress_ratio", 1)),
+         ),
+     )
+ 
+@@ -614,10 +616,31 @@
+     start: int,
+     end: int,
+     num_requests: int,
++    compress_ratio: int = 1,
+ ) -> None:
+     """Top-k of decode rows `[start, end)`, whole requests, into
+     `topk_out`."""
+     rows = end - start
++    _tree_rt = None
++    if (
++        os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1"
++        and num_requests == 1
++        and 2 <= rows <= 16
++    ):
++        from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++            get_tree_runtime,
++        )
++        _tree_rt = get_tree_runtime()
++    if (
++        _tree_rt is not None
++        and _tree_rt.step_active
++        and start == 0
++        and rows == _tree_rt.step_M
++        and not torch.cuda.is_current_stream_capturing()
++        and (max_seq_len // compress_ratio) + _tree_rt.step_M <= topk_tokens
++    ):
++        _tree_rt.fill_short_context_tree_topk(topk_out, topk_tokens, compress_ratio)
++        return
+     lens = decode.seq_lens[start:end]
+     row_lens = lens.reshape(-1)
+     block_table = decode.block_table[start:end]
+@@ -645,6 +668,10 @@
+             candidate_block_size,
+             out_workspace=logits_ws,
+         )
++        if _tree_rt is not None:
++            _tree_rt.apply_candidate_indexer_tail_mask(
++                logits, candidates, candidate_block_size, start, M_override=rows
++            )
+         decode_topk(
+             logits,
+             compact_lens,
+@@ -654,6 +681,10 @@
+             candidate_block_size,
+             row_lens,
+         )
++        if _tree_rt is not None:
++            _tree_rt.filter_tree_topk_tail(
++                topk_out, start, compress_ratio, M_override=rows
++            )
+         return
+     # A uniform step's tokens of one request share their keys: score them in
+     # one CTA (their rows are consecutive and their block tables equal).
+@@ -690,6 +721,10 @@
+             group=group,
+             out_workspace=logits_ws,
+         )
++        if _tree_rt is not None:
++            _tree_rt.apply_paged_indexer_tail_mask(
++                logits, start + r0, compress_ratio, M_override=rows
++            )
+         if not own:
+             _select(
+                 logits,
+@@ -702,11 +737,19 @@
+             get_indexer_topk(topk_backend)(
+                 logits, lens[r0:r1], 1, topk_out[r0:r1], topk_tokens, max_seq_len
+             )
++            if _tree_rt is not None:
++                _tree_rt.filter_tree_topk_tail(
++                    topk_out[r0:r1], start + r0, compress_ratio, M_override=rows
++                )
+             del logits
+             continue
+         if sub_cands is not None and candidate_write:
+             decode_topk(logits, row_lens[r0:r1], sub_cands, candidate_block_size)
+         decode_topk(logits, row_lens[r0:r1], topk_out[r0:r1])
++        if _tree_rt is not None:
++            _tree_rt.filter_tree_topk_tail(
++                topk_out[r0:r1], start + r0, compress_ratio, M_override=rows
++            )
+         del logits
+ 
+ 

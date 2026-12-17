@@ -1,0 +1,711 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/core/sched/dsv41_fixed_policy.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Integrates PLD hybrid width selection (k=16/24/32) and Tree-DSpark width scheduling with v3 dynamic K=7/9 policy.
+sha256 of the original file:     7de92f87d8a76d4ab48d2c68917f3836bb92ee21603ee16314ee40a36facad11
+sha256 of the file after patch:  fff285942ded066d566de487c82dae2633f2d4bc3e5dfe11d3b499593411b727
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/core/sched/dsv41_fixed_policy.py
++++ b/vllm/v1/core/sched/dsv41_fixed_policy.py
+@@ -40,6 +40,89 @@
+             not in ("0", "false", "off", "no")
+         )
+         self.cost_model = OnlineCostModel() if online_enabled else None
++        # F4: two-tier width policy. Tier 1 = the shipped history policy over k = 1..5 (unchanged).
++        # Tier 2 = extended widths 6..N (N = min(VLLM_DSV41_EXT_K, num_speculative_tokens), any N up to the
++        # engine's limits): when tier 1 picks 5 for every request of the step and concurrency <=
++        # VLLM_DSV41_EXT_MAX_CONC (default 1), choose w in 5..N maximising sum_i E_i(w) / C(w), where E_i
++        # extends tier 1's E_i(5) with per-request decayed conditional acceptance of positions 6..N (prior
++        # VLLM_DSV41_EXT_PRIOR, strength VLLM_DSV41_EXT_STRENGTH), and C(w)/C(5) comes from the cost file
++        # VLLM_DSV41_EXT_COST_FILE (or inline JSON in VLLM_DSV41_EXT_COSTS):
++        #   {"<concurrency>": [T(k=0) or null, T(1), ..., T(N)] in ms, ...}   (row used: largest concurrency
++        #   <= the step's, else the smallest), falling back to 1 + VLLM_DSV41_EXT_ROW_FRAC * (w - 5).
++        # Only widths with a captured FULL graph at that concurrency are eligible. Needs
++        # num_speculative_tokens >= N, VLLM_DSV41_SUBWIDTH_GRAPHS up to width N (query length), and the
++        # config/vllm.py validation patch. Off when VLLM_DSV41_EXT_K is unset or <= 5.
++        spec_n = 5
++        try:
++            spec_n = int(vllm_config.speculative_config.num_speculative_tokens)
++        except Exception:
++            pass
++        ext_k = int(os.environ.get("VLLM_DSV41_EXT_K", "0") or 0)
++        self.ext_k = min(ext_k, spec_n) if ext_k > 5 and spec_n > 5 else 0
++        self.ext_max_conc = int(os.environ.get("VLLM_DSV41_EXT_MAX_CONC", "1"))
++        self.ext_row_frac = float(os.environ.get("VLLM_DSV41_EXT_ROW_FRAC", "0.04"))
++        self.ext_prior = float(os.environ.get("VLLM_DSV41_EXT_PRIOR", "0.5"))
++        self.ext_strength = float(os.environ.get("VLLM_DSV41_EXT_STRENGTH", "2.0"))
++        self.ext_margin = float(os.environ.get("VLLM_DSV41_EXT_MARGIN", "1.01"))
++        self.ext_steps = 0
++        self.ext_hist = [0] * max(16, self.ext_k + 1)
++        self.ext_costs = self._load_ext_costs() if self.ext_k else {}
++        # Lever 1: confidence-gated verify policy (default OFF; =1 aliases empirically proven zero-sync 'mask').
++        _cg_raw = os.environ.get("VLLM_DSV41_CONF_VERIFY_GATE", "0").strip().lower()
++        if _cg_raw in ("1", "mask", "true", "on"):
++            self.conf_gate_mode = "mask"
++        elif _cg_raw == "subwidth":
++            self.conf_gate_mode = "subwidth"
++        else:
++            self.conf_gate_mode = "off"
++        self.conf_mask_slope_scale = max(
++            0.0, min(1.0, float(os.environ.get("VLLM_DSV41_CONF_MASK_SLOPE_SCALE", "0.65")))
++        )
++        # Lever 2: per-request dynamic draft block length (L_base=7 default, L_ext=9 on high-acc 1-2u).
++        _dyn_base = int(os.environ.get("VLLM_DSV41_DYN_DRAFT_BASE_K", "7") or 7)
++        self.dyn_draft_block = (
++            os.environ.get("VLLM_DSV41_DYN_DRAFT_BLOCK", "0") == "1"
++            and self.ext_k > _dyn_base >= 5
++        )
++        self.dyn_base_k = _dyn_base if self.dyn_draft_block else self.ext_k
++        self.dyn_up_thr = float(os.environ.get("VLLM_DSV41_DYN_UP_THR", "0.65"))
++        self.dyn_up_steps = max(1, int(os.environ.get("VLLM_DSV41_DYN_UP_STEPS", "6")))
++        self.dyn_down_bad = max(1, int(os.environ.get("VLLM_DSV41_DYN_DOWN_BAD", "2")))
++        self.dyn_p8_min = float(os.environ.get("VLLM_DSV41_DYN_P8_MIN", "0.45"))
++        self.dyn_cooldown = max(0, int(os.environ.get("VLLM_DSV41_DYN_COOLDOWN", "32")))
++        self._last_choose_conc = 1
++        self.tree_spec = os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1"
++        self.tree_sampled_only = (
++            os.environ.get("VLLM_DSV41_TREE_SAMPLED_ONLY", "0") == "1"
++        )
++        self.tree_ema_decay = float(os.environ.get("VLLM_DSV41_TREE_EMA_DECAY", "0.85"))
++        self.tree_cost_oh_ms = float(os.environ.get("VLLM_DSV41_TREE_COST_OH_MS", "0.15"))
++        self.tree_sampled_min_k = max(
++            1, int(os.environ.get("VLLM_DSV41_TREE_SAMPLED_MIN_K", "5"))
++        )
++        self.tree_tail_lift = float(os.environ.get("VLLM_DSV41_TREE_TAIL_LIFT", "1.12"))
++        _tks_raw = os.environ.get("VLLM_DSV41_TREE_KS", "5,7,9")
++        _tree_cap = min(spec_n, 15)
++        _tks = sorted(
++            {
++                int(tok.strip())
++                for tok in _tks_raw.split(",")
++                if tok.strip() and 1 <= int(tok.strip()) <= _tree_cap
++            }
++        )
++        self.tree_ks = tuple(_tks) if _tks else (min(5, _tree_cap),)
++        self.tree_max_k = max(self.tree_ks)
++        _default_1u = [6.68, 7.81, 8.43, 8.79, 9.21, 9.68, 10.08, 10.48, 11.14, 11.19]
++        _c1 = self.ext_costs.get(1) if isinstance(self.ext_costs, dict) else None
++        if _c1 and len(_c1) >= 6:
++            self.tree_costs_ms = [float(v) if v is not None else _default_1u[min(i, len(_default_1u) - 1)] for i, v in enumerate(_c1)]
++        else:
++            self.tree_costs_ms = list(_default_1u)
++        self._tree_pos_init = (0.85, 0.68, 0.50, 0.36, 0.26, 0.16, 0.10, 0.06, 0.04)
++        self.dyn_steps_total = 0
++        self.dyn_steps_ext = 0
++        self.dyn_promotions = 0
++        self.dyn_demotions = 0
+         self.logger.info(
+             "DSV41 fixed measured CPU policy enabled: decay=%s; online_cost_model=%s; graph_aware=%s (full=%s, piecewise=%s)",
+             decay,
+@@ -48,6 +131,62 @@
+             self.graph_index.by_width if self.graph_index.enabled else "off",
+             self.graph_index.piecewise_tokens if self.graph_index.enabled else [],
+         )
++        if self.ext_k:
++            self.logger.info(
++                "DSV41 extended widths enabled (F4): k up to %d at concurrency <= %d; "
++                "row cost %.3f x C5, prior %.2f/%.1f, margin %.3f, cost rows %s",
++                self.ext_k, self.ext_max_conc, self.ext_row_frac, self.ext_prior,
++                self.ext_strength, self.ext_margin, sorted(self.ext_costs) or "none",
++            )
++        if self.conf_gate_mode != "off":
++            self.logger.info(
++                "DSV41 confidence verify gate enabled: mode=%s, mask_slope_scale=%.2f",
++                self.conf_gate_mode, self.conf_mask_slope_scale,
++            )
++        if self.dyn_draft_block:
++            self.logger.info(
++                "DSV41 dynamic draft block enabled: base_k=%d, ext_k=%d, max_conc=%d, "
++                "up_thr=%.2f, up_steps=%d, down_bad=%d, p8_min=%.2f, cooldown=%d",
++                self.dyn_base_k, self.ext_k, self.ext_max_conc,
++                self.dyn_up_thr, self.dyn_up_steps, self.dyn_down_bad,
++                self.dyn_p8_min, self.dyn_cooldown,
++            )
++        if self.tree_spec:
++            self.logger.info(
++                "DSV41 Tree-DSpark width controller enabled: sampled_only=%s, ks=%s, "
++                "decay=%.2f, cost_oh_ms=%.2f, sampled_min_k=%d, tail_lift=%.2f",
++                self.tree_sampled_only,
++                list(self.tree_ks),
++                self.tree_ema_decay,
++                self.tree_cost_oh_ms,
++                self.tree_sampled_min_k,
++                self.tree_tail_lift,
++            )
++        self.pld = None
++        if os.environ.get("VLLM_DSV41_PLD_HYBRID", "0").strip().lower() in (
++            "1", "true", "on", "yes"
++        ):
++            from .dsv41_pld import PLDSmartController, pld_dspark_max_k
++
++            _dspark_cap = pld_dspark_max_k(spec_n)
++            self.pld = PLDSmartController(
++                dspark_max_k=_dspark_cap,
++                max_k=spec_n,
++            )
++            self.logger.info(
++                "DSV41 PLD hybrid enabled: dspark_max_k=%d, pld_widths=%s, "
++                "min_prompt_len=%d, cont_min_n=%d, entry_min_n=%d, consec=%d, "
++                "high_rate_thr=%.2f (+%d), min_avail=%d",
++                self.pld.dspark_max_k,
++                list(self.pld.pld_widths),
++                self.pld.min_prompt_len,
++                self.pld.min_n,
++                self.pld.entry_min_n,
++                self.pld.consec_hits,
++                self.pld.high_rate_thr,
++                self.pld.high_rate_extra_n,
++                self.pld.min_avail,
++            )
+ 
+     def make_entry(self, request):
+         return self.new_entry(Policy({"decay": self.decay}))
+@@ -62,8 +201,74 @@
+             fresh=False,
+             seq=0,
+             failed=False,
++            ext_w=0,
++            ext_s=[0.0] * max(0, self.ext_k - 5),
++            ext_r=[0.0] * max(0, self.ext_k - 5),
++            dyn_block_k=self.dyn_base_k if self.dyn_draft_block else self.ext_k,
++            dyn_hi_streak=0,
++            dyn_lo_streak=0,
++            dyn_cooldown=0,
++            tree_pos_ema=list(self._tree_pos_init[: max(9, self.tree_max_k)])
++            + [0.02] * max(0, self.tree_max_k - len(self._tree_pos_init)),
++            tree_k_last=min(5, self.tree_max_k),
+         )
+ 
++    @staticmethod
++    def _req_has_penalties(request) -> bool:
++        sp = getattr(request, "sampling_params", None)
++        if sp is None:
++            return False
++        try:
++            if float(getattr(sp, "repetition_penalty", 1.0)) != 1.0:
++                return True
++            if float(getattr(sp, "frequency_penalty", 0.0)) != 0.0:
++                return True
++            if float(getattr(sp, "presence_penalty", 0.0)) != 0.0:
++                return True
++        except Exception:
++            return True
++        return False
++
++    @staticmethod
++    def _req_is_sampled(request) -> bool:
++        sp = getattr(request, "sampling_params", None)
++        if sp is None:
++            return False
++        try:
++            return float(getattr(sp, "temperature", 0.0)) > 0.0
++        except Exception:
++            return False
++
++    def _req_skip_tree(self, request) -> bool:
++        if self._req_has_penalties(request):
++            return True
++        if self.tree_sampled_only and not self._req_is_sampled(request):
++            return True
++        return False
++
++    def _tree_cost_ms(self, k: int) -> float:
++        if 0 <= k < len(self.tree_costs_ms):
++            return self.tree_costs_ms[k] + self.tree_cost_oh_ms
++        base = self.tree_costs_ms[-1]
++        return base + 0.35 * max(0, k - (len(self.tree_costs_ms) - 1)) + self.tree_cost_oh_ms
++
++    def _choose_tree_k(self, entry, request) -> int:
++        is_sampled = self._req_is_sampled(request)
++        min_k = self.tree_sampled_min_k if is_sampled else 1
++        cands = [k for k in self.tree_ks if k >= min_k]
++        if not cands:
++            cands = [self.tree_ks[-1]]
++        ema = entry.tree_pos_ema
++        best_k = cands[0]
++        best_rate = -1.0
++        for k in cands:
++            exp_tok = 1.0 + sum(ema[:k])
++            rate = exp_tok / max(self._tree_cost_ms(k), 1e-3)
++            if rate > best_rate:
++                best_rate = rate
++                best_k = k
++        return best_k
++
+     def admit(self, request):
+         if getattr(request, "verification_draft_limit", None) is None:
+             self.active[request.request_id] = self.make_entry(request)
+@@ -98,7 +303,173 @@
+             )
+             self.warned = True
+ 
++    def _load_ext_costs(self) -> dict:
++        import json
++        raw = os.environ.get("VLLM_DSV41_EXT_COSTS", "").strip()
++        path = os.environ.get("VLLM_DSV41_EXT_COST_FILE", "").strip()
++        try:
++            if not raw and path:
++                with open(path) as f:
++                    raw = f.read()
++            if not raw:
++                return {}
++            data = json.loads(raw)
++            if isinstance(data, dict) and "costs_ms" in data:
++                data = data["costs_ms"]
++            out = {}
++            for c, row in data.items():
++                if not str(c).strip().isdigit() or not isinstance(row, list):
++                    continue  # e.g. a "note" entry
++                row = [None if v is None else float(v) for v in row]
++                if len(row) > 5 and row[5] and row[5] > 0:
++                    out[int(c)] = row
++            return out
++        except Exception as exc:
++            self.logger.warning("DSV41 extended widths: ignoring cost rows (%s: %s)", type(exc).__name__, exc)
++            return {}
++
++    def _ext_ratio(self, w: int, concurrency: int) -> float:
++        """C(w) / C(5) at this concurrency."""
++        ratio = 1.0 + self.ext_row_frac * (w - 5)
++        if self.ext_costs:
++            keys = sorted(self.ext_costs)
++            le = [c for c in keys if c <= concurrency]
++            row = self.ext_costs[le[-1] if le else keys[0]]
++            if len(row) > w and row[w]:
++                ratio = row[w] / row[5]
++        if self.conf_gate_mode == "mask" and concurrency == 1 and ratio > 1.0:
++            ratio = 1.0 + (ratio - 1.0) * self.conf_mask_slope_scale
++        return ratio
++
++    def _step_ext_cap(self, entries: dict, concurrency: int) -> int:
++        if not self.ext_k:
++            return 5
++        if not self.dyn_draft_block:
++            return self.ext_k
++        if (
++            entries
++            and concurrency <= self.ext_max_conc
++            and all(
++                e is not None and not self.is_disabled(e) and e.dyn_block_k > self.dyn_base_k
++                for e in entries.values()
++            )
++        ):
++            return self.ext_k
++        return self.dyn_base_k
++
++    def _ext_expected(self, entry) -> list[float] | None:
++        """[E(5), E(6), ..., E(N)] for a request (E(5) from the tier-1 history policy)."""
++        try:
++            E = entry.plugin.expected_tokens()
++        except Exception:
++            return None
++        e = float(E[4])
++        p = max(0.0, float(E[4]) - float(E[3]))
++        out = [e]
++        for j in range(self.ext_k - 5):
++            q = (entry.ext_s[j] + self.ext_prior * self.ext_strength) / (entry.ext_r[j] + self.ext_strength)
++            p *= max(0.0, min(1.0, q))
++            e += p
++            out.append(e)
++        return out
++
++    def _ext_best(self, es: list[list[float]], concurrency: int, max_w: int | None = None) -> int:
++        """Best common width in 5..max_w for the requests whose E lists are `es`."""
++        cap_w = min(self.ext_k, max_w) if max_w is not None else self.ext_k
++        best_w, best = 5, sum(e[0] for e in es)
++        for j in range(1, cap_w - 4):
++            w = 5 + j
++            if self.graph_index.enabled and not self.graph_index.in_full_graph(concurrency, w):
++                continue
++            sc = sum(e[j] for e in es) / self._ext_ratio(w, concurrency)
++            if sc > best * self.ext_margin:
++                best_w, best = w, sc
++        return best_w
++
++    def _apply_ext(self, result, requests, concurrency):
++        if not self.ext_k:
++            return
++        entries = {rid: self.active.get(rid) for rid in result}
++        # Lever 1 subwidth mode at concurrency==1: schedule full active block width so
++        # GPUModelRunner selects the exact per-step physical subwidth from confidence_head.
++        if (
++            self.conf_gate_mode == "subwidth"
++            and concurrency == 1
++            and len(result) == 1
++        ):
++            rid, e = next(iter(entries.items()))
++            if e is not None and not self.is_disabled(e):
++                cap_w = self._step_ext_cap(entries, concurrency)
++                if self.graph_index.enabled:
++                    while cap_w > 5 and not self.graph_index.in_full_graph(1, cap_w):
++                        cap_w -= 1
++                e.ext_w = cap_w if cap_w > 5 else 0
++                result[rid] = cap_w
++                return
++        # When dyn_draft_block is enabled, allow widths 6..base_k at concurrency <= ext_max_conc
++        # (same as F4), and widths up to ext_k only when every active request is promoted.
++        ok = (
++            0 < len(result)
++            and concurrency <= self.ext_max_conc
++            and all(
++                e is not None and not self.is_disabled(e) and result[rid] == 5 and e.seq >= 1
++                for rid, e in entries.items()
++            )
++        )
++        es = [self._ext_expected(e) for e in entries.values()] if ok else []
++        if not ok or any(x is None for x in es):
++            for e in entries.values():
++                if e is not None:
++                    e.ext_w = 0
++            return
++        cap_w = self._step_ext_cap(entries, concurrency)
++        w = self._ext_best(es, concurrency, max_w=cap_w)
++        # On the first step after promotion to dyn_block_k=ext_k, allow probing up to cap_w
++        # if positions 8+ have not yet been observed enough to distinguish from prior.
++        if (
++            self.dyn_draft_block
++            and cap_w > self.dyn_base_k
++            and w <= self.dyn_base_k
++            and all(len(e.ext_r) >= 3 and e.ext_r[2] < 2.0 for e in entries.values())
++            and (not self.graph_index.enabled or self.graph_index.in_full_graph(concurrency, cap_w))
++        ):
++            w = cap_w
++        for rid, e in entries.items():
++            e.ext_w = w if w > 5 else 0
++            if w > 5:
++                result[rid] = w
++
+     def retained_limits(self, requests):
++        if self.conf_gate_mode == "subwidth" and len(requests) == 1:
++            res = self._retained_limits_base(requests)
++            if len(res) == 1:
++                rid = next(iter(res))
++                e = self.active.get(rid)
++                if e is not None and not self.is_disabled(e):
++                    cap_w = self._step_ext_cap({rid: e}, 1) if self.ext_k else 5
++                    if self.graph_index.enabled:
++                        while cap_w > 5 and not self.graph_index.in_full_graph(1, cap_w):
++                            cap_w -= 1
++                    res[rid] = cap_w
++            return res
++        if self.ext_k:
++            res = self._retained_limits_base(requests)
++            if res and len(requests) <= self.ext_max_conc:
++                entries = {rid: self.active.get(rid) for rid in res}
++                cap_w = self._step_ext_cap(entries, len(requests))
++                ws = {
++                    (min(cap_w, e.ext_w) if e is not None and not self.is_disabled(e) else 0)
++                    for e in entries.values()
++                }
++                if len(ws) == 1:
++                    w = ws.pop()
++                    if w > 5:
++                        for rid in res:
++                            res[rid] = w
++            return res
++        return self._retained_limits_base(requests)
++
++    def _retained_limits_base(self, requests):
+         conc = max(1, len(requests))
+         result = {
+             r.request_id: self._clamp_in_graph(self.active[r.request_id].k, conc)
+@@ -161,12 +532,22 @@
+             }
+         if all_k0:
+             self._k0_last_obs_bucket = obs_bucket
++        self._last_choose_conc = max(1, int(concurrency))
+         allowed_batch = self.graph_index.allowed_ks(concurrency, allow_k0)
+         precomputed_costs = _effective_costs(
+             concurrency,
+             cost_model=self.cost_model,
+             graph_index=self.graph_index,
+         )
++        if self.conf_gate_mode == "mask" and concurrency == 1:
++            _c0, _clist = precomputed_costs
++            if _clist:
++                _base0 = _clist[0]
++                _clist = [
++                    _base0 + (v - _base0) * self.conf_mask_slope_scale
++                    for v in _clist
++                ]
++                precomputed_costs = (_c0, _clist)
+         needs_init = any(
+             (e := self.active.get(r.request_id)) is not None
+             and getattr(r, "verification_draft_limit", None) is None
+@@ -406,6 +787,78 @@
+                             and e.seq >= 1
+                         ):
+                             e.plugin.trimmed = True
++        if self.conf_gate_mode == "subwidth" and concurrency == 1 and len(result) == 1 and not self.ext_k:
++            rid = next(iter(result))
++            e = self.active.get(rid)
++            if e is not None and not self.is_disabled(e):
++                result[rid] = self._clamp_in_graph(5, 1)
++        self._apply_ext(result, requests, concurrency)
++        if (
++            self.tree_spec
++            and concurrency == 1
++            and len(result) == 1
++            and len(requests) == 1
++        ):
++            r0 = requests[0]
++            rid = r0.request_id
++            e = self.active.get(rid)
++            if (
++                e is not None
++                and not self.is_disabled(e)
++                and not getattr(r0, "use_structured_output", False)
++                and getattr(r0, "verification_draft_limit", None) is None
++                and not self._req_skip_tree(r0)
++                and result.get(rid, 0) <= self.tree_max_k
++            ):
++                k_tree = self._choose_tree_k(e, r0)
++                e.tree_k_last = k_tree
++                k_sched = k_tree
++                avail_drafts = len(getattr(r0, "spec_token_ids", ()) or ())
++                if avail_drafts > 0 and k_sched > avail_drafts:
++                    k_sched = avail_drafts
++                if self.graph_index.enabled:
++                    _chosen = k_sched
++                    while _chosen > 1 and not self.graph_index.in_full_graph(1, _chosen):
++                        _chosen -= 1
++                    result[rid] = _chosen
++                else:
++                    result[rid] = k_sched
++                if self.dyn_draft_block:
++                    e.dyn_block_k = self.ext_k if k_tree > self.dyn_base_k else self.dyn_base_k
++                else:
++                    e.dyn_block_k = self.tree_max_k
++        if self.pld is not None:
++            if concurrency == 1 and len(requests) == 1:
++                r0 = requests[0]
++                rid0 = r0.request_id
++                e0 = self.active.get(rid0)
++                if (
++                    e0 is not None
++                    and not self.is_disabled(e0)
++                    and not getattr(r0, "use_structured_output", False)
++                    and not getattr(r0, "is_prefill_chunk", False)
++                    and getattr(r0, "verification_draft_limit", None) is None
++                ):
++                    def _pld_graph_ok(w: int) -> bool:
++                        return (not self.graph_index.enabled) or self.graph_index.in_full_graph(1, w)
++
++                    k_pld = self.pld.evaluate_b1(
++                        rid0,
++                        getattr(r0, "prompt_token_ids", None),
++                        getattr(r0, "output_token_ids", None),
++                        graph_ok_fn=_pld_graph_ok,
++                    )
++                    if k_pld > 0:
++                        avail0 = len(getattr(r0, "spec_token_ids", ()) or ())
++                        if avail0 >= k_pld or avail0 == 0:
++                            result[rid0] = k_pld
++                        elif avail0 > self.pld.dspark_max_k and _pld_graph_ok(avail0):
++                            result[rid0] = avail0
++            else:
++                for r_other in requests:
++                    st_o = self.pld.reqs.get(r_other.request_id)
++                    if st_o is not None:
++                        st_o.active_k = 0
+         return result
+ 
+     def scheduled(self, output, residents, concurrency):
+@@ -572,14 +1025,136 @@
+             load_epoch=hash(key),
+         )
+         self.trace(dict(event="feedback", **event))
++        _is_tree_step = (
++            self.tree_spec
++            and concurrency == 1
++            and 1 <= drafted <= len(entry.tree_pos_ema)
++            and 0 <= accepted <= drafted
++            and not getattr(request, "use_structured_output", False)
++            and not self._req_skip_tree(request)
++        )
++        if _is_tree_step:
++            d = self.tree_ema_decay
++            ema = entry.tree_pos_ema
++            for j in range(drafted):
++                obs = 1.0 if accepted >= (j + 1) else 0.0
++                ema[j] = d * ema[j] + (1.0 - d) * obs
++            if drafted < len(ema):
++                p_last = ema[drafted - 1]
++                p_prev = ema[drafted - 2] if drafted >= 2 else 1.0
++                cond = min(0.92, max(0.25, p_last / max(p_prev, 1e-3)))
++                if accepted >= max(drafted - 1, 3):
++                    cond = min(0.95, cond * self.tree_tail_lift)
++                est = p_last
++                for j in range(drafted, len(ema)):
++                    est *= cond
++                    ema[j] = d * ema[j] + (1.0 - d) * est
+         if not valid:
++            # In subwidth mode, GPUModelRunner may narrow k_ver < drafted on low-confidence
++            # steps, making scheduler pass valid=False (has_invalid_drafts). Still allow
++            # Lever 2 demotion/decay when a promoted request drops below 6 accepted tokens.
++            if (
++                self.dyn_draft_block
++                and self.conf_gate_mode == "subwidth"
++                and 0 <= accepted <= drafted
++                and not getattr(request, "use_structured_output", False)
++            ):
++                self._update_dyn_block(entry, drafted, accepted, allow_promote=False)
+             return
++        if self.pld is not None and self.pld.observe_feedback(rid, drafted, accepted):
++            return
++        if self.ext_k:
++            dec = entry.plugin.decay if hasattr(entry.plugin, "decay") else 0.95
++            for j in range(len(entry.ext_r)):
++                entry.ext_r[j] *= dec
++                entry.ext_s[j] *= dec
++            if drafted > 5:
++                self.ext_steps += 1
++                self.ext_hist[min(accepted, len(self.ext_hist) - 1)] += 1
++                if accepted >= 5:
++                    for j in range(drafted - 5):
++                        entry.ext_r[j] += 1.0
++                        if accepted >= 6 + j:
++                            entry.ext_s[j] += 1.0
++                        else:
++                            break
++                event = dict(event, k=5, accepted=min(accepted, 5), timing_valid=False)
++                if self.ext_steps % 2000 == 0:
++                    self.logger.info("DSV41 extended widths: %d ext steps, accepted histogram %s",
++                                     self.ext_steps, self.ext_hist[: self.ext_k + 1])
++            if self.dyn_draft_block and not _is_tree_step:
++                self._update_dyn_block(entry, drafted, accepted, allow_promote=True)
++        if _is_tree_step and event.get("k", 0) > 5:
++            event = dict(event, k=5, accepted=min(int(event.get("accepted", 0)), 5), timing_valid=False)
+         try:
+             entry.plugin.observe(event)
+             entry.fresh = True
+         except Exception as exc:
+             self.fail(rid, entry, exc)
+ 
++    def _update_dyn_block(self, entry, drafted: int, accepted: int, allow_promote: bool) -> None:
++        self.dyn_steps_total += 1
++        if entry.dyn_block_k > self.dyn_base_k:
++            self.dyn_steps_ext += 1
++        pr = self.ext_prior * self.ext_strength
++        st = self.ext_strength
++        if entry.dyn_block_k <= self.dyn_base_k:
++            if not allow_promote:
++                entry.dyn_hi_streak = max(0, entry.dyn_hi_streak - 1)
++                return
++            if entry.dyn_cooldown > 0:
++                entry.dyn_cooldown -= 1
++                entry.dyn_hi_streak = 0
++                return
++            if len(entry.ext_r) >= 2:
++                p6 = (entry.ext_s[0] + pr) / (entry.ext_r[0] + st)
++                p7 = (entry.ext_s[1] + pr) / (entry.ext_r[1] + st)
++                if (
++                    drafted >= self.dyn_base_k
++                    and accepted >= 6
++                    and p6 * p7 >= self.dyn_up_thr
++                    and entry.ext_r[1] >= 4.0
++                ):
++                    entry.dyn_hi_streak += 1
++                    if entry.dyn_hi_streak >= self.dyn_up_steps:
++                        entry.dyn_block_k = self.ext_k
++                        entry.dyn_lo_streak = 0
++                        self.dyn_promotions += 1
++                else:
++                    entry.dyn_hi_streak = max(0, entry.dyn_hi_streak - 1)
++        else:
++            p8 = (
++                (entry.ext_s[2] + pr) / (entry.ext_r[2] + st)
++                if len(entry.ext_r) >= 3
++                else 1.0
++            )
++            bad_p8 = len(entry.ext_r) >= 3 and entry.ext_r[2] >= 2.0 and p8 < self.dyn_p8_min
++            unwanted_ext = (
++                self.conf_gate_mode != "subwidth"
++                and allow_promote
++                and entry.ext_w <= self.dyn_base_k
++            )
++            if accepted < 6 or bad_p8 or unwanted_ext:
++                entry.dyn_lo_streak += 2 if (bad_p8 or unwanted_ext) else 1
++                if entry.dyn_lo_streak >= self.dyn_down_bad:
++                    entry.dyn_block_k = self.dyn_base_k
++                    entry.dyn_hi_streak = 0
++                    entry.dyn_lo_streak = 0
++                    self.dyn_demotions += 1
++                    if bad_p8 or unwanted_ext:
++                        entry.dyn_cooldown = self.dyn_cooldown
++            else:
++                entry.dyn_lo_streak = 0
++        if self.dyn_steps_total % 2000 == 0:
++            self.logger.info(
++                "DSV41 dyn draft block: %d/%d steps at L=%d (prom=%d, dem=%d)",
++                self.dyn_steps_ext,
++                self.dyn_steps_total,
++                self.ext_k,
++                self.dyn_promotions,
++                self.dyn_demotions,
++            )
++
+     def draft_budget(self, request) -> int | None:
+         """Max draft tokens this request can possibly use on the next step.
+ 
+@@ -590,10 +1165,44 @@
+         unclamped throughput estimator wants to climb.
+         """
+         entry = self.active.get(request.request_id)
+-        if entry is None or self.is_disabled(entry):
++        if entry is None:
++            return self.dyn_base_k if self.dyn_draft_block else None
++        if self.is_disabled(entry):
+             return None
++        if self.pld is not None and self._last_choose_conc == 1:
++            pld_k = self.pld.draft_budget(request.request_id)
++            if pld_k > 0:
++                return pld_k
++        if (
++            self.tree_spec
++            and self._last_choose_conc == 1
++            and not getattr(request, "use_structured_output", False)
++            and not self._req_skip_tree(request)
++        ):
++            # Always keep DSpark draft on a captured FULL CUDA graph width
++            # (dyn_base_k=7 or ext_k=9); smaller target k_tree in {3,4,5,7}
++            # consumes the exact best-first prefix of the q=7 tree.
++            k_want = self._choose_tree_k(entry, request)
++            entry.tree_k_last = k_want
++            if self.dyn_draft_block:
++                return self.ext_k if k_want > self.dyn_base_k else self.dyn_base_k
++            return self.tree_max_k
++        if self.conf_gate_mode == "subwidth" and self._last_choose_conc == 1:
++            if self.dyn_draft_block:
++                return entry.dyn_block_k
++            return self.ext_k if self.ext_k else 5
+         if entry.k == 0:
+             return 0
++        if self.dyn_draft_block:
++            if (
++                entry.dyn_block_k > self.dyn_base_k
++                and self._last_choose_conc <= self.ext_max_conc
++            ):
++                return self.ext_k
++            if self.ext_k and entry.ext_w > 5:
++                return min(entry.ext_w, self.dyn_base_k)
++        elif self.ext_k and entry.ext_w > 5:
++            return entry.ext_w
+         if not getattr(entry.plugin, "trimmed", False) or entry.k >= 5:
+             return 5
+         if self._batch_target_k is not None:
+@@ -610,6 +1219,8 @@
+ 
+     def forget(self, request_id):
+         self.active.pop(request_id, None)
++        if self.pld is not None:
++            self.pld.remove_request(request_id)
+ 
+     def observe(self, request_id, drafted, accepted):
+         # Compatibility with old scheduler call; actual observations are

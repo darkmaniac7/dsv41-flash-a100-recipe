@@ -1,0 +1,248 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/compressor.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds static ratio-2 compressor rings (VLLM_DSV41_STATIC_COMP_RING=1) preserving full 2.61M-token GPU KV capacity with PLD k=32.
+sha256 of the original file:     e14d08edefba7c6326adee995f7a9324f81bec6b04442904a5734544977d182a
+sha256 of the file after patch:  0fa52aa0f862ee1d898b92be7dd5d09ae65b101245799ae8c7b62463c61f1ea2
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/compressor.py
++++ b/vllm/models/deepseek_v41/compressor.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ from dataclasses import dataclass
++import os
+ from typing import Any, ClassVar, cast
+ 
+ import torch
+@@ -33,6 +34,185 @@
+ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCacheSpec
+ 
+ 
++def static_comp_ring_enabled(vllm_config: VllmConfig) -> bool:
++    """Opt-in static CompressorStateCache ring outside the HMA block pool.
++
++    When num_speculative_tokens > 9 (e.g., K=16/24/32 for PLD hybrid), keeping
++    CompressorStateCache in HMA widens block_size from 16 (64 KiB) to 32/64
++    (128/256 KiB), shrinking the shared GPU KV pool from 25,593 to 11,409 blocks.
++    Allocating the 3 ratio-2 compressor rings statically outside HMA costs only
++    15.75 MiB total at max_num_seqs=20, block_size=64, and preserves the exact
++    117,216 B HMA slot size and full 25,593-block (2.49x 1M) GPU KV pool.
++    """
++    return (
++        os.environ.get("VLLM_DSV41_STATIC_COMP_RING", "0").strip().lower()
++        in ("1", "true", "on", "yes")
++        and vllm_config.parallel_config.prefill_context_parallel_size == 1
++    )
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _static_comp_ring_slots_kernel(
++    token_to_req_ptr,
++    req_state_idx_ptr,
++    positions_ptr,
++    swa_slot_mapping_ptr,
++    out_slot_mapping_ptr,
++    num_tokens,
++    CAPACITY: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    m = offs < num_tokens
++    swa_slot = tl.load(swa_slot_mapping_ptr + offs, mask=m, other=-1)
++    active = m & (swa_slot >= 0)
++    req = tl.load(token_to_req_ptr + offs, mask=active, other=-1)
++    valid = active & (req >= 0)
++    state_idx = tl.load(
++        req_state_idx_ptr + tl.where(valid, req, 0), mask=valid, other=-1
++    )
++    valid = valid & (state_idx >= 0)
++    pos = tl.load(positions_ptr + offs, mask=valid, other=0)
++    slot = (state_idx.to(tl.int64) + 1) * CAPACITY + (pos % CAPACITY)
++    tl.store(out_slot_mapping_ptr + offs, tl.where(valid, slot, -1), mask=m)
++
++
++class StaticCompressorRingState:
++    """Lightweight per-worker state for static CompressorStateCache rings (outside HMA)."""
++
++    def __init__(
++        self, max_num_reqs: int, max_num_tokens: int, device: torch.device
++    ) -> None:
++        self.max_num_reqs = int(max_num_reqs)
++        self.device = torch.device(device)
++        # Initialized 0..max_num_reqs-1 so CUDA graph capture sees valid per-req slots.
++        self.request_state_indices = torch.arange(
++            self.max_num_reqs, dtype=torch.int32, device=self.device
++        )
++        self._comp_slot_buf = torch.empty(
++            (max(int(max_num_tokens), 8192),), dtype=torch.int64, device=self.device
++        )
++        self._rings: list[torch.Tensor] = []
++
++    def register_ring(self, kv_cache: torch.Tensor) -> None:
++        self._rings.append(kv_cache)
++
++    def _is_capturing(self) -> bool:
++        return (
++            self.device.type == "cuda"
++            and torch.cuda.is_available()
++            and torch.cuda.is_current_stream_capturing()
++        )
++
++    def prepare_for_capture(self) -> None:
++        if self._is_capturing():
++            return
++        self.request_state_indices.copy_(
++            torch.arange(self.max_num_reqs, dtype=torch.int32, device=self.device)
++        )
++        # Pre-compile _static_comp_ring_slots_kernel before capture/serving (0 runtime JIT stalls).
++        if self.device.type == "cuda" and self._rings:
++            caps = sorted({int(r.shape[1]) for r in self._rings if r.ndim >= 2})
++            dummy_req = torch.zeros((16,), dtype=torch.int32, device=self.device)
++            dummy_swa = torch.full((16,), -1, dtype=torch.int64, device=self.device)
++            for pos_dtype in (torch.int64, torch.int32):
++                dummy_pos = torch.arange(16, dtype=pos_dtype, device=self.device)
++                for cap in caps:
++                    self.compute_compressor_static_ring_slots(
++                        dummy_req, dummy_pos, dummy_swa, cap
++                    )
++
++    def reset_capture_state(self) -> None:
++        if self._is_capturing():
++            return
++        for ring in self._rings:
++            ring.zero_()
++        self.request_state_indices.fill_(-1)
++
++    def prepare_step(self, idx_mapping: torch.Tensor, num_reqs: int) -> None:
++        if self._is_capturing():
++            return
++        n = min(int(num_reqs), self.max_num_reqs)
++        self.request_state_indices.fill_(-1)
++        if n > 0:
++            self.request_state_indices[:n].copy_(idx_mapping[:n], non_blocking=True)
++
++    def compute_compressor_static_ring_slots(
++        self,
++        token_to_req_indices: torch.Tensor,
++        positions: torch.Tensor,
++        swa_slot_mapping: torch.Tensor,
++        capacity: int,
++    ) -> torch.Tensor:
++        num_tokens = positions.numel()
++        if num_tokens > self._comp_slot_buf.numel():
++            self._comp_slot_buf = torch.empty(
++                (num_tokens,), dtype=torch.int64, device=self.device
++            )
++        out = self._comp_slot_buf[:num_tokens]
++        if positions.device.type == "cuda":
++            _static_comp_ring_slots_kernel[(triton.cdiv(num_tokens, 256),)](
++                token_to_req_indices,
++                self.request_state_indices,
++                positions,
++                swa_slot_mapping,
++                out,
++                num_tokens,
++                CAPACITY=capacity,
++                BLOCK=256,
++            )
++            return out
++        # Exact CPU reference path (used by CPU unit tests; mirrors Triton kernel bit-for-bit)
++        active = swa_slot_mapping >= 0
++        req = token_to_req_indices.to(torch.int64)
++        valid = active & (req >= 0) & (req < self.max_num_reqs)
++        safe_req = torch.where(valid, req, torch.zeros_like(req))
++        state_idx = self.request_state_indices[safe_req].to(torch.int64)
++        valid = valid & (state_idx >= 0)
++        slot = (state_idx + 1) * int(capacity) + (positions.to(torch.int64) % int(capacity))
++        out.copy_(torch.where(valid, slot, torch.full_like(slot, -1)))
++        return out
++
++
++_STATIC_COMP_RING_STATE: StaticCompressorRingState | None = None
++
++
++def get_static_comp_ring_state() -> StaticCompressorRingState | None:
++    return _STATIC_COMP_RING_STATE
++
++
++def ensure_static_comp_ring_state(
++    max_num_reqs: int,
++    max_num_tokens: int,
++    device: torch.device,
++    ring_tensor: torch.Tensor,
++) -> StaticCompressorRingState:
++    global _STATIC_COMP_RING_STATE
++    if _STATIC_COMP_RING_STATE is None or _STATIC_COMP_RING_STATE.device != torch.device(device):
++        _STATIC_COMP_RING_STATE = StaticCompressorRingState(
++            max_num_reqs=max_num_reqs,
++            max_num_tokens=max_num_tokens,
++            device=device,
++        )
++    _STATIC_COMP_RING_STATE.register_ring(ring_tensor)
++    return _STATIC_COMP_RING_STATE
++
++
++def prepare_static_comp_ring_for_capture() -> None:
++    if _STATIC_COMP_RING_STATE is not None:
++        _STATIC_COMP_RING_STATE.prepare_for_capture()
++
++
++def reset_static_comp_ring_capture_state() -> None:
++    if _STATIC_COMP_RING_STATE is not None:
++        _STATIC_COMP_RING_STATE.reset_capture_state()
++
++
++def update_static_comp_ring_step(idx_mapping: torch.Tensor, num_reqs: int) -> None:
++    if _STATIC_COMP_RING_STATE is not None:
++        _STATIC_COMP_RING_STATE.prepare_step(idx_mapping, num_reqs)
++
++
+ class CompressorBackend(AttentionBackend):
+     def __init__(self):
+         super().__init__()
+@@ -258,15 +438,26 @@
+             host_kv_offload_enabled,
+         )
+ 
+-        if host_kv_offload_enabled():
+-            # Allocate outside HMA pool so 32 KiB compressor pages do not
+-            # widen 22.5 KiB Indexer K blocks by 35.4% (~3 MiB total @ c=32).
++        _hkv_on = host_kv_offload_enabled()
++        _scr_on = (not _hkv_on) and static_comp_ring_enabled(vllm_config)
++        if _hkv_on or _scr_on:
++            # Allocate outside HMA pool so wide compressor rings (e.g. 64 rows =
++            # 256 KiB at K=32) do not widen 117,216 B HMA blocks and halve KV capacity.
+             max_reqs = vllm_config.scheduler_config.max_num_seqs
+             self.kv_cache = torch.zeros(
+                 (max_reqs + 1, self.block_size, self.state_dim),
+                 dtype=self.dtype,
+                 device=current_platform.device_type,
+             )
++            if _scr_on:
++                max_toks = max(
++                    int(vllm_config.scheduler_config.max_num_batched_tokens),
++                    max_reqs * (int(vllm_config.num_speculative_tokens) + 1),
++                    8192,
++                )
++                ensure_static_comp_ring_state(
++                    max_reqs, max_toks, self.kv_cache.device, self.kv_cache
++                )
+             self._static_offload_ring = True
+ 
+     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+@@ -408,6 +599,8 @@
+             )
+ 
+             mgr = get_host_kv_offload_manager()
++            if mgr is None:
++                mgr = get_static_comp_ring_state()
+             assert mgr is not None
+             swa_meta = cast(Any, attn_metadata[f"{self.k_cache_prefix}.swa_cache"])
+             state_cache = self.state_cache.kv_cache

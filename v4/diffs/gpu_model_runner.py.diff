@@ -1,0 +1,486 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/worker/gpu/model_runner.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Wires Tree-DSpark runtime state, per-request temperature/penalty bypass detection, PLD draft overrides, and static compressor ring hooks.
+sha256 of the original file:     0e027657e81b90ad7d0fca90222a7881d110865184424a802dabc1e96b0d9d13
+sha256 of the file after patch:  824bac7b3438d998c31f3adbef1b77ecd4f82b716bfb3552d70abc7d4b7c35a1
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -326,6 +326,8 @@
+                 self.speculator = init_speculator(
+                     self.vllm_config, self.device, self.req_states
+                 )
++                if getattr(self.speculator, "_pld_helper", None) is not None:
++                    self.speculator._pld_req_states = self.req_states
+ 
+             self.use_aux_hidden_state_outputs = (
+                 self.speculative_config.uses_aux_hidden_states
+@@ -348,6 +350,24 @@
+ 
+         self.step_timing = StepTimingCollector()
+         self.adaptive_verification: AdaptiveVerificationManager | None = None
++        self._static_comp_ring_fn: Any = None
++        if os.environ.get("VLLM_DSV41_STATIC_COMP_RING", "0") == "1":
++            from vllm.models.deepseek_v41.compressor import (
++                update_static_comp_ring_step,
++            )
++
++            self._static_comp_ring_fn = update_static_comp_ring_step
++        self._tree_rt: Any = None
++        self._tree_sampled_only: bool = (
++            os.environ.get("VLLM_DSV41_TREE_SAMPLED_ONLY", "0") == "1"
++        )
++        if os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1" and self.num_speculative_steps > 0:
++            from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import init_tree_runtime
++            _tree_cap_k = min(
++                int(getattr(self.speculator, "_dspark_max_k", self.num_speculative_steps)),
++                15,
++            )
++            self._tree_rt = init_tree_runtime(self.device, self.max_num_reqs, _tree_cap_k)
+         self.input_buffers = InputBuffers(
+             max_num_reqs=self.max_num_reqs,
+             max_num_tokens=self.max_num_tokens,
+@@ -894,6 +914,12 @@
+             self.kv_connector = NO_OP_KV_CONNECTOR
+         else:
+             self.kv_caches_by_layer = kv_caches_dict
++            if self._tree_rt is not None:
++                self._tree_rt.register_kv_caches(
++                    self.compilation_config.static_forward_context,
++                    self.kv_cache_config,
++                    model=self.model,
++                )
+             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+ 
+             # AuxOutput connector requires resolved kv_cache_config.
+@@ -1216,6 +1242,12 @@
+                     input_buffers = self.input_buffers
+                     if self.pcp_manager is not None:
+                         input_buffers = self.pcp_manager.input_buffers
++                    if os.environ.get("VLLM_DSV41_STATIC_COMP_RING", "0") == "1":
++                        from vllm.models.deepseek_v41.compressor import (
++                            prepare_static_comp_ring_for_capture,
++                        )
++
++                        prepare_static_comp_ring_for_capture()
+                     self.cudagraph_manager.capture(
+                         self.model,
+                         self.model_state,
+@@ -1256,6 +1288,12 @@
+                     _dsv41_offload_mgr = get_host_kv_offload_manager()
+                     if _dsv41_offload_mgr is not None:
+                         _dsv41_offload_mgr.reset_capture_state()
++                    if os.environ.get("VLLM_DSV41_STATIC_COMP_RING", "0") == "1":
++                        from vllm.models.deepseek_v41.compressor import (
++                            reset_static_comp_ring_capture_state,
++                        )
++
++                        reset_static_comp_ring_capture_state()
+ 
+             # Warmup activations stay cached on the capture streams, which
+             # nothing allocates from after capture; release them.
+@@ -1306,6 +1344,14 @@
+         req_idx = self.req_states.remove_request(req_id)
+         if req_idx is None:
+             return False
++        if self._tree_rt is not None:
++            self._tree_rt.clear_request(int(req_idx))
++        _cg = getattr(self.speculator, "_conf_gate", None) if self.speculator is not None else None
++        if _cg is not None:
++            _cg.on_remove_request(req_id, req_idx)
++        _pld = getattr(self.speculator, "_pld_helper", None) if self.speculator is not None else None
++        if _pld is not None:
++            _pld.on_remove_request(req_idx)
+         _uni1_hooks()[2](req_idx)
+         if self.pooling_runner is not None:
+             self.pooling_runner.remove_request(req_idx)
+@@ -1371,6 +1417,12 @@
+                 self.adaptive_verification.add_request(req_index)
+             if self.speculator is not None:
+                 self.speculator.add_request(req_index, new_req_data)
++                _cg = getattr(self.speculator, "_conf_gate", None)
++                if _cg is not None:
++                    _cg.on_add_request(req_index, new_req_data)
++                _pld = getattr(self.speculator, "_pld_helper", None)
++                if _pld is not None:
++                    _pld.on_add_request(req_index, new_req_data.prefill_token_ids, prompt_len)
+ 
+             if self.pooling_runner is not None:
+                 assert new_req_data.pooling_params is not None
+@@ -1535,6 +1587,46 @@
+             num_reqs, num_toks, max_query_len, decode_graph_eligible
+         )
+ 
++    def _req_has_tree_incompatible_penalties(self, req_idx: int) -> bool:
++        if self.sampler is None:
++            return False
++        _ps = getattr(self.sampler, "penalties_state", None)
++        if _ps is not None:
++            try:
++                _up = getattr(_ps, "use_penalty", None)
++                if _up is not None and bool(_up[req_idx]):
++                    return True
++                _rp = float(_ps.repetition_penalty.np[req_idx])
++                _fp = float(_ps.frequency_penalty.np[req_idx])
++                _pp = float(_ps.presence_penalty.np[req_idx])
++                if (_rp != 1.0) or (_fp != 0.0) or (_pp != 0.0):
++                    return True
++            except Exception:
++                return True
++        if getattr(self.sampler, "watermarking", None) is not None:
++            try:
++                if bool(self.sampler.watermarking.np[req_idx]):
++                    return True
++            except Exception:
++                return True
++        return False
++
++    def _req_is_tree_temp_blocked(self, req_idx: int) -> bool:
++        if not getattr(self, "_tree_sampled_only", False):
++            return False
++        if self.sampler is None:
++            return True
++        _ss = getattr(self.sampler, "sampling_states", None)
++        if _ss is None:
++            return True
++        try:
++            return float(_ss.temperature.np[req_idx]) <= 0.0
++        except Exception:
++            return True
++
++    def _req_should_bypass_tree(self, req_idx: int) -> bool:
++        return self._req_has_tree_incompatible_penalties(req_idx) or self._req_is_tree_temp_blocked(req_idx)
++
+     def prepare_inputs(
+         self,
+         scheduler_output: SchedulerOutput,
+@@ -1655,6 +1747,31 @@
+         )
+         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+ 
++        _will_use_tree = False
++        if self._tree_rt is not None and self._tree_rt.kv_registered:
++            _has_penalties = (
++                self._req_should_bypass_tree(int(idx_mapping_np[0]))
++                if num_reqs == 1
++                else False
++            )
++            _max_tree_m = min(16, self._tree_rt.max_spec_steps + 1)
++            if (
++                num_reqs == 1
++                and not batch_req_state.has_prefill
++                and total_num_draft_tokens > 0
++                and num_tokens == total_num_logits
++                and 2 <= num_tokens <= _max_tree_m
++                and not scheduler_output.has_structured_output_requests
++                and not _has_penalties
++                and self._tree_rt.req_has_tree[int(idx_mapping_np[0])]
++            ):
++                _will_use_tree = True
++            else:
++                for _ri in idx_mapping_np:
++                    self._tree_rt.fallback_to_linear_trunk(
++                        int(_ri), self.req_states.draft_tokens
++                    )
++
+         # Some input token ids are directly read from the last sampled tokens
+         # and draft tokens. Also, get the logits indices to sample tokens from.
+         logits_indices = combine_sampled_and_draft_tokens(
+@@ -1738,6 +1855,56 @@
+                 else None
+             ),
+         )
++        if self._tree_rt is not None:
++            self._tree_rt.next_step_active = _will_use_tree
++        _cg = getattr(self.speculator, "_conf_gate", None) if self.speculator is not None else None
++        if _cg is not None and _cg.mode == "mask":
++            from vllm.v1.worker.gpu.spec_decode import rejection_sampler as _rs_mod
++
++            _cg.mask_active = False
++            _rs_mod.set_active_conf_mask_gate(None)
++            if (
++                not _will_use_tree
++                and input_batch.num_draft_tokens > 0
++                and not input_batch.has_prefill
++                and input_batch.num_reqs <= _cg.max_reqs
++                and input_batch.num_tokens % input_batch.num_reqs == 0
++                and input_batch.num_draft_tokens_per_req is not None
++                and not input_batch.has_structured_output_reqs
++                and self.sampler is not None
++                and not any(int(idx) in _cg.manual_spec_k_reqs for idx in input_batch.idx_mapping_np)
++            ):
++                k_sched = input_batch.num_tokens // input_batch.num_reqs - 1
++                if (
++                    1 <= k_sched <= _cg.max_k
++                    and bool((input_batch.num_draft_tokens_per_req[: input_batch.num_reqs] == k_sched).all())
++                    and input_batch.expanded_local_pos.shape[0] == input_batch.num_tokens
++                ):
++                    if input_batch.num_reqs == 1:
++                        _r0 = int(input_batch.idx_mapping_np[0])
++                        dead = input_batch.expanded_local_pos > _cg.live_req[_r0, k_sched]
++                        input_batch.is_padding[: input_batch.num_tokens].copy_(dead)
++                        if _cg.online_cal:
++                            _cg.last_kver[_r0].copy_(_cg.live_req[_r0, k_sched])
++                    else:
++                        dead = input_batch.expanded_local_pos > _cg.live_req[
++                            input_batch.expanded_idx_mapping, k_sched
++                        ]
++                        input_batch.is_padding.scatter_(0, input_batch.logits_indices.long(), dead)
++                        if _cg.online_cal:
++                            _cg.last_kver[input_batch.idx_mapping] = _cg.live_req[
++                                input_batch.idx_mapping, k_sched
++                            ]
++                    _cg.mask_active = True
++                    _cg.mask_k_sched = k_sched
++                    _rs_mod.set_active_conf_mask_gate(_cg)
++                    _cg.steps_gated += 1
++                    if _cg.tp_rank == 0 and _cg.steps_gated % 1000 == 0:
++                        logger.info(
++                            "DSV41 conf mask gate: %d steps active (last k_sched=%d)",
++                            _cg.steps_gated,
++                            k_sched,
++                        )
+         if self.pcp_manager is not None:
+             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+         return input_batch
+@@ -1878,6 +2045,26 @@
+                 input_batch.idx_mapping,
+                 self.sampler.req_states.prefill_len.gpu,
+             )
++        elif self._tree_rt is not None and self._tree_rt.step_active and input_batch.num_reqs == 1:
++            assert self.rejection_sampler is not None
++            M = self._tree_rt.step_M
++            per_node = torch.empty((M, 1), dtype=torch.int64, device=self.device)
++            r2.tp_greedy_nonspec(gathered_stats[:M], tp_size, per_node)
++            sampled = torch.full(
++                (1, self.rejection_sampler.num_speculative_steps + 1),
++                -1,
++                dtype=torch.int64,
++                device=self.device,
++            )
++            num_sampled = torch.empty(1, dtype=torch.int32, device=self.device)
++            num_rejected = torch.empty(1, dtype=torch.int32, device=self.device)
++            self._tree_rt.run_tree_rejection_sample(
++                per_node.view(-1),
++                input_batch.input_ids[:M],
++                sampled,
++                num_sampled,
++                num_rejected,
++            )
+         else:
+             assert self.rejection_sampler is not None
+             from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+@@ -2143,6 +2330,27 @@
+         # uni: a step with a request outside the resident region takes a graph
+         # of the second set (keyed num_active_loras=-1), else no graph.
+         _uni_variant = (not is_profile) and bool(_uni1_hooks()[3]())
++        _cg = getattr(self.speculator, "_conf_gate", None) if self.speculator is not None else None
++        if _cg is not None and _cg.mode == "subwidth" and not dummy_run and not is_profile:
++            _k_ver = _cg.maybe_select_subwidth(
++                batch_req_state,
++                scheduler_output,
++                self.cudagraph_manager,
++                effective_loras=(-1 if _uni_variant else num_active_loras),
++            )
++            if _k_ver is not None and batch_req_state is not None:
++                _k_sched = int(batch_req_state.num_draft_tokens_np[0])
++                if _k_ver < _k_sched:
++                    _new_nt = 1 + _k_ver
++                    batch_req_state = batch_req_state._replace(
++                        num_tokens=_new_nt,
++                        num_scheduled_tokens=np.array([_new_nt], dtype=np.int32),
++                        num_draft_tokens_np=np.array([_k_ver], dtype=np.int32),
++                    )
++                    num_toks = _new_nt
++                    max_query_len = _new_nt
++                    uniform_tok_count = _new_nt
++                _cg.record_step_kver(int(batch_req_state.idx_mapping_np[0]), _k_ver)
+         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
+             self.cudagraph_manager,
+             num_reqs,
+@@ -2179,6 +2387,32 @@
+                 scheduler_output, batch_req_state, batch_desc, num_active_loras
+             )
+             block_tables, slot_mappings = self.prepare_attn(input_batch)
++            if self._tree_rt is not None:
++                if self._tree_rt.next_step_active:
++                    _r0_i = int(input_batch.idx_mapping_np[0])
++                    _cg_t = (
++                        getattr(self.speculator, "_conf_gate", None)
++                        if self.speculator is not None
++                        else None
++                    )
++                    _allow_cm = bool(envs.VLLM_MOE_SKIP_PADDING) and (
++                        _cg_t is None or _r0_i not in _cg_t.manual_spec_k_reqs
++                    )
++                    self._tree_rt.begin_tree_step(
++                        _r0_i,
++                        input_batch.num_tokens,
++                        input_batch.positions,
++                        slot_mappings,
++                        block_tables,
++                        is_padding=(
++                            input_batch.is_padding
++                            if envs.VLLM_MOE_SKIP_PADDING
++                            else None
++                        ),
++                        allow_conf_mask=_allow_cm,
++                    )
++                else:
++                    self._tree_rt.clear_tree_step()
+             # Mamba prefix-cache pre-copy: migrate recurrent state across block
+             # boundaries before the forward. Runs only on real batches, and
+             # before model_state.prepare_attn gathers num_accepted_tokens so the
+@@ -2200,6 +2434,8 @@
+                 )
+                 self._set_active_loras(*lora_inputs)
+         else:
++            if self._tree_rt is not None:
++                self._tree_rt.clear_tree_step()
+             # No actual tokens to run. A dummy run for DP or memory profiling.
+             # DP padding can exceed max_model_len; split so each dummy request
+             # fits a block-table row (bounded by max_num_reqs).
+@@ -2347,6 +2583,8 @@
+             # values above.
+             **self.model_state.prepare_inputs(input_batch, self.req_states),
+         }
++        if self._static_comp_ring_fn is not None:
++            self._static_comp_ring_fn(input_batch.idx_mapping, input_batch.num_reqs)
+         if not self.is_first_pp_rank:
+             # Update for non-first PP ranks.
+             if not requires_raw_input_tokens(self.model):
+@@ -2545,6 +2783,21 @@
+         sampler_output, num_sampled, num_rejected = self.sample(
+             hidden_states, input_batch, grammar_output
+         )
++        if self._tree_rt is not None and self._tree_rt.step_active:
++            self._tree_rt.compact_after_verify(
++                hidden_states,
++                aux_hidden_states,
++                sampler_output.sampled_token_ids,
++                num_sampled,
++                input_batch.input_ids,
++                input_batch.positions,
++            )
++        _cg_post_s = getattr(self.speculator, "_conf_gate", None) if self.speculator is not None else None
++        if _cg_post_s is not None and _cg_post_s.mask_active:
++            from vllm.v1.worker.gpu.spec_decode import rejection_sampler as _rs_mod
++
++            _cg_post_s.mask_active = False
++            _rs_mod.set_active_conf_mask_gate(None)
+ 
+         if self.pp_handler is not None:
+             # Broadcast to non-last PP ranks (handles spec decode multi-token).
+@@ -2647,23 +2900,35 @@
+             spec_hidden_states = get_drafter_hidden_states(
+                 self.model, draft_hidden_states
+             )
+-            with self.draft_context():
+-                draft_tokens = self.speculator.propose(
+-                    input_batch,
+-                    attn_metadata,
+-                    slot_mappings_by_layer,
+-                    spec_hidden_states,
+-                    aux_hidden_states,
+-                    num_sampled,
+-                    num_rejected,
+-                    self.req_states.last_sampled_tokens,
+-                    self.req_states.next_prefill_tokens,
+-                    self.sampler.sampling_states.temperature.gpu,
+-                    self.sampler.sampling_states.seeds.gpu,
+-                    num_speculative_tokens=num_spec_tokens,
+-                    dp_sync_state=dp_sync_state,
+-                    mm_inputs=mm_inputs,
++            _tree_bypass = (
++                self._tree_rt is not None
++                and input_batch.num_reqs == 1
++                and (
++                    self._req_should_bypass_tree(int(input_batch.idx_mapping_np[0]))
++                    or bool(input_batch.has_structured_output_reqs)
+                 )
++            )
++            self.speculator._tree_bypass_step = _tree_bypass
++            try:
++                with self.draft_context():
++                    draft_tokens = self.speculator.propose(
++                        input_batch,
++                        attn_metadata,
++                        slot_mappings_by_layer,
++                        spec_hidden_states,
++                        aux_hidden_states,
++                        num_sampled,
++                        num_rejected,
++                        self.req_states.last_sampled_tokens,
++                        self.req_states.next_prefill_tokens,
++                        self.sampler.sampling_states.temperature.gpu,
++                        self.sampler.sampling_states.seeds.gpu,
++                        num_speculative_tokens=num_spec_tokens,
++                        dp_sync_state=dp_sync_state,
++                        mm_inputs=mm_inputs,
++                    )
++            finally:
++                self.speculator._tree_bypass_step = False
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(
+                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
+@@ -2671,10 +2936,53 @@
+             if num_spec_tokens < self.num_speculative_steps:
+                 draft_tokens[:, num_spec_tokens:] = -1
+             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
++            _tree_committed = False
++            if self._tree_rt is not None:
++                _tm = getattr(self.speculator, "_tree_markov", None)
++                _pld_used = bool(
++                    getattr(self.speculator, "_pld_step_active", False)
++                    or getattr(self.speculator, "_last_propose_was_pld", False)
++                )
++                _tree_k_cap = min(
++                    self._tree_rt.max_spec_steps,
++                    int(getattr(self.speculator, "_dspark_max_k", self._tree_rt.max_spec_steps)),
++                )
++                if (
++                    _tm is not None
++                    and input_batch.num_reqs == 1
++                    and 1 <= num_spec_tokens <= _tree_k_cap
++                    and not input_batch.has_structured_output_reqs
++                    and not _tree_bypass
++                    and not _pld_used
++                ):
++                    self._tree_rt.commit_proposed_tree(
++                        int(input_batch.idx_mapping_np[0]),
++                        int(num_spec_tokens),
++                        _tm,
++                    )
++                    _tree_committed = True
++                else:
++                    for _ri in input_batch.idx_mapping_np:
++                        self._tree_rt.clear_request(int(_ri))
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.record_confidences(
+                     self.speculator.draft_token_confidence_probs, input_batch
+                 )
++            _cg_prop = getattr(self.speculator, "_conf_gate", None)
++            if _cg_prop is not None:
++                if _tree_committed:
++                    _r0_c = int(input_batch.idx_mapping_np[0])
++                    if _cg_prop.mode == "mask":
++                        _cg_prop.live_req[_r0_c].copy_(_cg_prop.k_full_rows[0])
++                    _cg_prop.pending_req_id = None
++                else:
++                    _cg_prop.after_propose(
++                        input_batch,
++                        self.speculator.draft_token_confidence_probs,
++                        num_spec_tokens,
++                        self.main_stream,
++                        int(getattr(self.speculator, "_last_active_draft_k", self.num_speculative_steps)),
++                    )
+ 
+         if self.num_speculative_steps > 0:
+             # Spec-decode and diffusion LLMs both use draft tokens but the latter does

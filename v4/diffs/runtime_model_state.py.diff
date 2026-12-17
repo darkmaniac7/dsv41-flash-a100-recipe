@@ -1,0 +1,73 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Exposes tree-speculation runtime buffers on SM80 specialized decode model state.
+sha256 of the original file:     2260fa629f8f30da487cbb073c1e5ec74c43b6562a4235ceb6fa16235e8ba81c
+sha256 of the file after patch:  60c67e4911ebfa7f8908f90140709972b855481c4d35046539b79bd724f1a5eb
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py
+@@ -184,7 +184,15 @@
+             if key is not None:
+                 assert ubatch_idx == 0
+                 self._stage_lookback(input_batch)
+-                attn_metadata = self.graphs.replay(key)
++                replay_key = key
++                if key[0] == 1 and os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1":
++                    from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++                        get_tree_runtime,
++                    )
++                    _tr = get_tree_runtime()
++                    if _tr is not None and _tr.step_active and key[2] == _tr.step_M:
++                        replay_key = (-key[0], key[1], key[2], key[3])
++                attn_metadata = self.graphs.replay(replay_key)
+                 if attn_metadata is not None:
+                     return attn_metadata
+         return build(
+@@ -219,6 +227,12 @@
+             )
+             ctx = torch.cuda.stream(stream) if use_shared else nullcontext()
+             with ctx:
++                _tree_cap_rt = None
++                if os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1":
++                    from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++                        get_tree_runtime,
++                    )
++                    _tree_cap_rt = get_tree_runtime()
+                 for key in self.graphs.capture_keys():
+                     self._recording = key
+                     try:
+@@ -232,6 +246,27 @@
+                         )
+                     finally:
+                         self._recording = None
++                    if (
++                        _tree_cap_rt is not None
++                        and key[0] == 1
++                        and 2 <= key[2] <= 16
++                    ):
++                        _tree_cap_rt.step_active = True
++                        _tree_cap_rt.step_M = key[2]
++                        self._recording = (-key[0], key[1], key[2], key[3])
++                        try:
++                            self.prepare_attn(
++                                padded_decode_batch(key, input_buffers, self.max_model_len),
++                                CUDAGraphMode.FULL,
++                                block_tables.get_dummy_block_tables(key[1]),
++                                block_tables.get_dummy_slot_mappings(key[3]),
++                                attn_groups,
++                                kv_cache_config,
++                            )
++                        finally:
++                            self._recording = None
++                            _tree_cap_rt.step_active = False
++                            _tree_cap_rt.step_M = 0
+         super().capture_inner_cudagraphs(
+             input_buffers, block_tables, attn_groups, kv_cache_config, stream
+         )

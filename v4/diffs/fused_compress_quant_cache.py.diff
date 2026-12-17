@@ -1,0 +1,146 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds tree-aware slot write indexing and static compressor ring hooks for KV compression cache updates.
+sha256 of the original file:     a888665612fe1d24b41a7de0dab63c12a0af3d521da6c3c87ff733eb08b8c4d4
+sha256 of the file after patch:  a8d363d1c5e20b7d883da5a81607c657af3da00c79e11fe3d77815cbd3725541
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py
++++ b/vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """V4.1 state saving/compression and independently schedulable cache insertion."""
+ 
++import os
++
+ import torch
+ 
+ from vllm.models.deepseek_v4.common.ops.fused_indexer_q import _fp32x2_to_fp4x2
+@@ -123,6 +125,28 @@
+         cos_stride = cos_sin_cache.stride(0)
+         cache_stride, cache_block = kv_cache.stride(0), kv_cache.shape[1]
+     grid = num_reqs + triton.cdiv(num_tokens, compress_ratio)
++    _use_tree = False
++    _tree_parent = slot_mapping
++    _tree_mode = slot_mapping
++    _raw_staging = kv_score
++    if (
++        compress_ratio == 2
++        and not has_prev_rows
++        and state_cache is not None
++        and os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1"
++    ):
++        from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++            get_tree_runtime,
++        )
++        _tr = get_tree_runtime()
++        if _tr is not None and _tr.kv_registered:
++            _ci = _tr.get_cr2_idx(rms_norm_weight)
++            _tree_parent = _tr.tree_parent_buf
++            _tree_mode = _tr.tree_mode_flag
++            _raw_staging = _tr.cr2_raw_staging[_ci]
++            _use_tree = True
++            grid = num_reqs + num_tokens
++
+     _fused_save_compress_norm_kernel[(grid,)](
+         kv_score,
+         positions,
+@@ -137,6 +161,9 @@
+         cos_sin_cache,
+         kv_cache,
+         kv_slot_mapping,
++        _tree_parent,
++        _tree_mode,
++        _raw_staging,
+         num_cache_tokens,
+         num_tokens,
+         num_reqs,
+@@ -154,6 +181,7 @@
+         CACHE_BLOCK=cache_block,
+         INSERT_CACHE=kv_cache is not None,
+         SANITIZE_CACHE_NANS=_ON_GFX950,
++        USE_TREE=_use_tree,
+         num_warps=4,
+         **({"launch_pdl": False} if current_platform.is_cuda() else {}),
+     )
+@@ -174,6 +202,9 @@
+     cos_sin,
+     cache,
+     cache_slots,
++    tree_parent,
++    tree_mode,
++    raw_staging,
+     num_cache_tokens,
+     num_tokens,
+     num_reqs,
+@@ -191,11 +222,64 @@
+     CACHE_BLOCK: tl.constexpr,
+     INSERT_CACHE: tl.constexpr,
+     SANITIZE_CACHE_NANS: tl.constexpr,
++    USE_TREE: tl.constexpr,
+ ):
+     pid = tl.program_id(0)
+     d = tl.arange(0, 512)
+ 
+     if COMPRESS_RATIO == 2:  # noqa: SIM102 (constexpr branch, then runtime)
++        if USE_TREE:
++            if tl.load(tree_mode) != 0:
++                if pid == 0:
++                    return
++                u = pid - 1
++                if u >= num_tokens or u >= 16:
++                    return
++                src_u = raw + u.to(tl.int64) * RAW_STRIDE
++                stg_u = raw_staging + u.to(tl.int64) * 1024
++                kv_u = tl.load(src_u + d)
++                sc_u = tl.load(src_u + 512 + d)
++                tl.store(stg_u + d, kv_u)
++                tl.store(stg_u + 512 + d, sc_u)
++                pos_u = tl.load(positions + u)
++                if (pos_u + 1) % 2 != 0:
++                    return
++                par = tl.load(tree_parent + u)
++                if par >= 0:
++                    src_p = raw + par.to(tl.int64) * RAW_STRIDE
++                    kv_p = tl.load(src_p + d)
++                    sc_p = tl.load(src_p + 512 + d)
++                else:
++                    slot0 = tl.load(state_slots)
++                    if slot0 < 0:
++                        return
++                    ring = state + (slot0 // STATE_BLOCK).to(tl.int64) * STATE_STRIDE
++                    prev = ring + ((pos_u - 1) % STATE_BLOCK) * STATE_ROW_STRIDE
++                    kv_p = tl.load(prev + d)
++                    sc_p = tl.load(prev + 512 + d)
++                peak = tl.maximum(sc_p, sc_u)
++                wp = tl.exp(sc_p - peak)
++                wu = tl.exp(sc_u - peak)
++                pooled = (kv_p * wp + kv_u * wu) / (wp + wu)
++                row = _store_latent(pooled, u, norm_weight, latent, EPS)
++                if INSERT_CACHE:
++                    _insert_latent(
++                        row,
++                        u,
++                        pos_u,
++                        cos_sin,
++                        cache,
++                        cache_slots,
++                        num_cache_tokens,
++                        COS_STRIDE,
++                        CACHE_STRIDE,
++                        CACHE_BLOCK,
++                        COMPRESS_RATIO,
++                        SANITIZE_CACHE_NANS,
++                    )
++                return
++            if pid >= num_reqs + tl.cdiv(num_tokens, 2):
++                return
+         if pid < num_reqs:
+             # Request program: the group closed by the chunk's first token,
+             # then the ring tail store.

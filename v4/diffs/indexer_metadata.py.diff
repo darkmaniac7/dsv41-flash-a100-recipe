@@ -1,0 +1,108 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds tree-speculation tail mask and candidate offset metadata for the SM80 sparse indexer.
+sha256 of the original file:     6c428fe19185f88106ed3b5f361f12d4f6f7579462f2fbc854f610601b2040c7
+sha256 of the file after patch:  3eaa12f64a609eda1e65cb78c81e54cf98b32e754ab1fa6d9344af83e70ad166
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py
+@@ -18,6 +18,8 @@
+ K cache is always MXFP4 (`indexer_uses_fp4`).
+ """
+ 
++import os
++
+ import torch
+ 
+ import vllm.envs as envs
+@@ -94,16 +96,36 @@
+         # of compress ratio 1) keeps the token slots.
+         slot_mapping = m.slot_mapping
+         if self.compress_ratio > 1:
+-            slot_mapping = get_compressed_slot_mapping(
+-                num_tokens,
+-                m.slot_mapping,
+-                m.query_start_loc,
+-                m.seq_lens,
+-                m.block_table_tensor,
+-                self.kv_cache_spec.num_states,
+-                self.compress_ratio,
+-                out=self.compressed_slot_mapping_buffer,
+-            )
++            _tree_done = False
++            if os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1":
++                from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++                    get_tree_runtime,
++                )
++                _tr = get_tree_runtime()
++                if _tr is not None and _tr.step_active and m.num_reqs == 1 and num_tokens == _tr.step_M:
++                    self.compressed_slot_mapping_buffer.fill_(-1)
++                    _tr.build_cr2_meta(
++                        m.seq_lens,
++                        m.block_table_tensor[:1],
++                        None,
++                        self.compressed_slot_mapping_buffer,
++                        None,
++                        int(self.kv_cache_spec.num_states),
++                        int(self.kv_cache_spec.block_size),
++                    )
++                    slot_mapping = self.compressed_slot_mapping_buffer[:num_tokens]
++                    _tree_done = True
++            if not _tree_done:
++                slot_mapping = get_compressed_slot_mapping(
++                    num_tokens,
++                    m.slot_mapping,
++                    m.query_start_loc,
++                    m.seq_lens,
++                    m.block_table_tensor,
++                    self.kv_cache_spec.num_states,
++                    self.compress_ratio,
++                    out=self.compressed_slot_mapping_buffer,
++                )
+         metadata = DeepseekV32IndexerMetadata(
+             seq_lens=m.seq_lens,
+             max_seq_len=m.max_seq_len,
+@@ -127,6 +149,7 @@
+         metadata.num_prefill_tokens = num_prefill_tokens
+         if num_prefills > 0:
+             metadata.prefill = self._build_prefill(m, num_decodes, num_prefills)
++        metadata._tree_compress_ratio = self.compress_ratio
+         if num_decodes > 0:
+             metadata.decode = self._build_decode(m, num_decodes, num_decode_tokens)
+         return metadata
+@@ -225,6 +248,28 @@
+         decode_lens_cpu = torch.diff(m.query_start_loc_cpu[: num_decodes + 1])
+         max_decode_len = int(decode_lens_cpu.max().item())
+         uniform = max_decode_len == int(decode_lens_cpu.min().item())
++        if (
++            os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1"
++            and num_decodes == 1
++        ):
++            from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++                get_tree_runtime,
++            )
++            _tr = get_tree_runtime()
++            if _tr is not None and _tr.step_active and num_decode_tokens == _tr.step_M:
++                if self.compress_ratio > 1:
++                    _tr.build_cr2_meta(
++                        m.seq_lens,
++                        block_table[:1],
++                        self.expanded_block_table_buffer[:num_decode_tokens],
++                        self.compressed_slot_mapping_buffer,
++                        seq_lens,
++                        int(self.kv_cache_spec.num_states),
++                        int(self.kv_cache_spec.block_size),
++                    )
++                else:
++                    _tr.set_cr1_indexer_lens(m.seq_lens, seq_lens)
++                uniform = True
+         if self.use_adaptive_verification or m.max_query_len > max_decode_len:
+             # Varlen graphs are captured for up to m.max_query_len (next_n)
+             # tokens per request while dummy decode_lens_cpu may be narrower.

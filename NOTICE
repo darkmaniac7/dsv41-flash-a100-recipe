@@ -3,7 +3,7 @@ Copyright 2026 darkmaniac7
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 It configures, runs or refers to the projects below. Apart from the diffs and native extension sources in f4/, m16/,
-pg1/, v3/ and cherry/ (see item 7), it contains no code of theirs.
+pg1/, v3/, cherry/ and v4/ (see item 7), it contains no code of theirs.
 
 1. dsv41-sm80-hostkv (https://github.com/domrockt/dsv41-sm80-hostkv), Apache License 2.0
    Copyright 2026 the dsv41-sm80-hostkv contributors
@@ -41,7 +41,7 @@ pg1/, v3/ and cherry/ (see item 7), it contains no code of theirs.
    The optional S4b DSpark drafter overlay (overlay-s4b-drafter.safetensors, MIT License) is hosted separately on
    Hugging Face and is not part of this repository.
 
-7. Modified engine files and native extension sources (f4/, m16/, pg1/, v3/, cherry/)
+7. Modified engine files and native extension sources (f4/, m16/, pg1/, v3/, cherry/, v4/)
    The diffs modify files of the vLLM package inside the dsv41-sm80-hostkv image built from commit
    d79c4c9d998440f07b51812e0482d608fb74c9cd, all under the Apache License 2.0:
      F4:     vllm/v1/core/sched/dsv41_fixed_policy.py, vllm/v1/core/sched/dsv41_measured_policy.py, vllm/config/vllm.py,
@@ -55,6 +55,10 @@ pg1/, v3/ and cherry/ (see item 7), it contains no code of theirs.
              v3/native/densew4_v5.cu), all under Apache License 2.0
      cherry: 14 modified vLLM / dsv41-sm80-hostkv files (see cherry/MANIFEST) and cherry/native/engram_cpu_gather.cpp
              derived from HalfVulpes/Deepinfer-SM80 (item 4), all under Apache License 2.0
+     v4:     16 modified vLLM / canoziia/vllm-sm80 / dsv41-sm80-hostkv files (see v4/MANIFEST; engram.py also retains
+             HalfVulpes/Deepinfer-SM80 Apache-2.0 attribution), 2 extra modules (v4/extra/dsv41_tree_runtime.py,
+             v4/extra/dsv41_pld.py), and native extension sources (v4/native/dsv41_tree_kernels.cu,
+             v4/native/dsv41_pld.cpp), all under Apache License 2.0
    The diffs contain excerpts of those files as context lines. build_engine_patches.sh applies them to the files of the
    user's own image and compiles the native extensions from source inside a CPU-only container of that image; the
    resulting files are modified versions of the originals under the Apache License 2.0. Each diff starts with a

@@ -1,0 +1,242 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds PLD copy-draft override and tree verification buffer wiring alongside v3 confidence masking.
+sha256 of the original file:     b98affbf7a34d22553311253430535c66e7b37d75f2de19f6ea3663b7f60d65f
+sha256 of the file after patch:  0b90bd652d9388a7bd44f94ad8b72c26d32b6b7cb3e14a0c9a2af9e0f3bc19c0
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -70,7 +70,31 @@
+         speculator_config = speculative_config.speculator_config
+         assert isinstance(speculator_config, DFlashSpeculatorConfig)
+         self.sample_from_anchor = speculator_config.sample_from_anchor
+-        self.num_query_per_req = speculator_config.num_query_tokens
++        self._dspark_max_k = self.num_speculative_steps
++        if (
++            self.sample_from_anchor
++            and os.environ.get("VLLM_DSV41_PLD_HYBRID", "0").strip().lower()
++            in ("1", "true", "on", "yes")
++        ):
++            from vllm.v1.core.sched.dsv41_pld import pld_dspark_max_k
++
++            self._dspark_max_k = pld_dspark_max_k(self.num_speculative_steps)
++        self.num_query_per_req = (
++            self._dspark_max_k
++            if self.sample_from_anchor
++            else speculator_config.num_query_tokens
++        )
++        _dyn_base = int(os.environ.get("VLLM_DSV41_DYN_DRAFT_BASE_K", "7") or 7)
++        self._dyn_draft_block = (
++            os.environ.get("VLLM_DSV41_DYN_DRAFT_BLOCK", "0") == "1"
++            and self.sample_from_anchor
++            and 0 < _dyn_base < self.num_query_per_req
++        )
++        self._dyn_base_k = _dyn_base if self._dyn_draft_block else self.num_query_per_req
++        self._dyn_ext_max_conc = max(
++            1, int(os.environ.get("VLLM_DSV41_EXT_MAX_CONC", "2") or 2)
++        )
++        self._last_active_draft_k = self.num_query_per_req
+ 
+         self.parallel_drafting_token_id = get_parallel_drafting_token_id(
+             self.draft_model_config.hf_config
+@@ -98,8 +122,17 @@
+             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+             and not self.context_kv_only
+         ):
++            _aux_cap = self._num_graph_context_tokens(self.max_num_reqs)
++            if self._dyn_draft_block:
++                _aux_cap = max(
++                    _aux_cap,
++                    self._num_graph_context_tokens(
++                        min(self._dyn_ext_max_conc, self.max_num_reqs)
++                    ),
++                )
++            _aux_cap = max(_aux_cap, self.num_speculative_steps + 1)
+             self._aux_staging = torch.zeros(
+-                self._num_graph_context_tokens(self.max_num_reqs),
++                _aux_cap,
+                 len(aux_layers) * vllm_config.model_config.get_hidden_size(),
+                 dtype=self.dtype,
+                 device=device,
+@@ -175,11 +208,23 @@
+                 dspark_req_sizes = parsed
+                 dspark_max_tokens = parsed[-1] * self.num_query_per_req
+ 
++        if self._dyn_draft_block:
++            decode_query_lens = {
++                self._dyn_base_k: self.max_num_reqs,
++                self.num_query_per_req: min(self._dyn_ext_max_conc, self.max_num_reqs),
++            }
++            if dspark_max_tokens is not None and dspark_req_sizes:
++                dspark_max_tokens = max(
++                    dspark_req_sizes[-1] * self._dyn_base_k,
++                    min(self._dyn_ext_max_conc, self.max_num_reqs) * self.num_query_per_req,
++                )
++        else:
++            decode_query_lens = {self.num_query_per_req: self.max_num_reqs}
+         self.query_cudagraph_manager = DFlashCudaGraphManager(
+             self.vllm_config,
+             self.device,
+             cudagraph_mode,
+-            decode_query_lens={self.num_query_per_req: self.max_num_reqs},
++            decode_query_lens=decode_query_lens,
+             decode_request_sizes=dspark_req_sizes,
+             decode_max_tokens_override=dspark_max_tokens,
+         )
+@@ -458,7 +503,34 @@
+ 
+     def _num_graph_context_tokens(self, num_reqs: int) -> int:
+         # Context rows a captured draft step stores: one full verify per request.
+-        return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
++        if self._dyn_draft_block and num_reqs > self._dyn_ext_max_conc:
++            return min(num_reqs * (self._dyn_base_k + 1), self.max_num_tokens)
++        return min(num_reqs * (self._dspark_max_k + 1), self.max_num_tokens)
++
++    def _resolve_draft_block_k(
++        self,
++        num_reqs: int,
++        num_speculative_tokens: int | None,
++        dummy_run: bool,
++        is_profile: bool,
++        has_prefill: bool = False,
++    ) -> int:
++        if not self._dyn_draft_block:
++            return self.num_query_per_req
++        if dummy_run or is_profile:
++            return (
++                self.num_query_per_req
++                if num_reqs <= self._dyn_ext_max_conc
++                else self._dyn_base_k
++            )
++        if (
++            not has_prefill
++            and num_reqs <= self._dyn_ext_max_conc
++            and num_speculative_tokens is not None
++            and int(num_speculative_tokens) > self._dyn_base_k
++        ):
++            return self.num_query_per_req
++        return self._dyn_base_k
+ 
+     def _precompute_context_kv(
+         self, start: int, end: int, dummy_run: bool = False
+@@ -554,10 +626,15 @@
+         if dummy_run and dp_sync_state is not None:
+             num_reqs = min(num_reqs, dp_sync_state.num_reqs)
+         num_target_tokens = input_batch.num_tokens
+-        num_query_tokens = num_reqs * self.num_query_per_req
++        active_q = self._resolve_draft_block_k(
++            num_reqs, num_speculative_tokens, dummy_run, is_profile,
++            has_prefill=input_batch.has_prefill,
++        )
++        self._last_active_draft_k = active_q
++        num_query_tokens = num_reqs * active_q
+         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
+         self.draft_max_seq_len = min(
+-            max_seq_len + self.num_query_per_req, self.max_model_len
++            max_seq_len + active_q, self.max_model_len
+         )
+         if (
+             not dummy_run
+@@ -655,8 +732,8 @@
+                 self.dcp_size,
+                 self.block_tables.cp_interleave,
+                 self.parallel_drafting_token_id,
+-                self.num_query_per_req,
+-                self.num_speculative_steps,
++                active_q,
++                active_q if self._dyn_draft_block else self._dspark_max_k,
+                 self.max_num_reqs,
+                 self.max_num_tokens,
+                 self.max_model_len,
+@@ -664,6 +741,28 @@
+                 num_reqs,
+             )
+ 
++        self._last_propose_was_pld = False
++        _pld_helper = getattr(self, "_pld_helper", None)
++        if (
++            _pld_helper is not None
++            and not dummy_run
++            and not is_profile
++            and num_reqs == 1
++            and not input_batch.has_prefill
++            and not input_batch.has_structured_output_reqs
++            and num_speculative_tokens is not None
++            and int(num_speculative_tokens) > self._dspark_max_k
++            and _pld_helper.bypass_dspark
++        ):
++            return self._propose_pld_bypass(
++                input_batch=input_batch,
++                last_hidden_states=last_hidden_states,
++                aux_hidden_states=aux_hidden_states,
++                num_rejected=num_rejected,
++                k_pld=min(int(num_speculative_tokens), self.num_speculative_steps),
++                dummy_run=dummy_run,
++            )
++
+         if num_speculative_tokens == 0:
+             # No drafts are needed: store the context K/V to keep the drafter in
+             # sync, and skip the query pass. Replay the captured ctx-prep CUDA
+@@ -697,17 +796,17 @@
+             self._build_uniform_batch_dp_sync(
+                 dp_sync_state,
+                 num_reqs,
+-                self.num_query_per_req,
++                active_q,
+             )
+             if dp_sync_state is not None
+             else (None, num_query_tokens)
+         )
+-        # Every DFlash step has exactly num_query_per_req tokens, so we can use FULL CGs
++        # Every DFlash step has exactly active_q tokens, so we can use FULL CGs
+         batch_desc, batch_sync = dispatch_cg_and_sync_dp(
+             self.query_cudagraph_manager,
+             num_reqs,
+             num_batch_tokens,
+-            uniform_token_count=self.num_query_per_req,
++            uniform_token_count=active_q,
+             dp_size=self.dp_size,
+             dp_rank=self.dp_rank,
+             need_eager=is_profile,
+@@ -751,9 +850,9 @@
+             draft_attn_metadata = self._build_uniform_attn_metadata(
+                 num_reqs=num_reqs,
+                 batch_desc=batch_desc,
+-                num_query_per_req=self.num_query_per_req,
++                num_query_per_req=active_q,
+                 seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+-                step=self.num_query_per_req,
++                step=active_q,
+                 causal=self._group_causal,
+             )
+         else:
+@@ -782,6 +881,22 @@
+                 cudagraph_runtime_mode=batch_desc.cg_mode,
+             )
+ 
++        if (
++            _pld_helper is not None
++            and not dummy_run
++            and not is_profile
++            and num_reqs == 1
++            and not input_batch.has_prefill
++            and not input_batch.has_structured_output_reqs
++            and num_speculative_tokens is not None
++            and int(num_speculative_tokens) > self._dspark_max_k
++            and not _pld_helper.bypass_dspark
++        ):
++            self._overlay_pld_nonbypass(
++                input_batch=input_batch,
++                k_pld=min(int(num_speculative_tokens), self.num_speculative_steps),
++                dspark_active_q=active_q,
++            )
+         return self.draft_tokens[:num_reqs]
+ 
+ 

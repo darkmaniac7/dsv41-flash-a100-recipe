@@ -11,21 +11,26 @@
 #
 # Profiles (see CHANGELOG.md). Patched engine files and native extensions are built once by ./build_engine_patches.sh,
 # mounted read-only and checked against their MANIFEST.sha256 at every start:
-#   SPEC_PROFILE=v3 (default)     v3 decode stack: CUDA Markov/CtxKV/SWA kernels, TP4 decode GEMM configs, shared
-#                                 INT8 g128 lm_head, GPU-dynamic MoE W2, zero-sync confidence-gated verify, dynamic
-#                                 K=7/9 draft block (pair with S4b drafter overlay)
+#   SPEC_PROFILE=v4 (default)     v4 stack: v3 decode stack + Tree-DSpark (sampled-only T>0, KS=5,7,9, per-request T=0
+#                                 and penalty linear bypass) + Prompt-Lookup Copy Drafts (PLD k=32) + static ratio-2
+#                                 compressor rings preserving full 2.61M-token GPU KV cache (pair with S4b overlay)
+#               =v3               prior v3 decode stack + dynamic K=7/9 draft block (byte-identical rollback, S4b overlay)
 #               =v3-stock         v3 decode stack tuned for stock drafter weights (K=7, zero drafter overlay)
-#               =v3-k7            v3 decode stack with fixed K=7 draft block (for S4b drafter overlay)
-#               =f4               F4 drafter upgrade (7-token drafts, rollback to prior release)
+#               =v3-k7            v3 decode stack with fixed K=7 draft block (with S4b drafter overlay)
+#               =f4               F4 drafter upgrade (7-token drafts, prior release rollback)
 #               =k5               the engine as shipped, 5-token drafts
-#   ROUTER_PROFILE=m16 (default)  router fix for 9-16 rows per step (exact; included in v3)
+#   ROUTER_PROFILE=m16 (default)  router fix for 9-16 rows per step (included in v3/v4)
 #                 =stock          the engine's router as shipped
 #   PREFILL_PROFILE=pg1 (default) NCCL P2P across the PCIe root complex, pairwise Engram all-to-all, 32 Engram reader
 #                                 threads
 #                  =x1            the NCCL settings and 16 reader threads only, no patched files
 #                  =stock         the engine as shipped
-#   CHERRY_PROFILE=auto (default) hybrid AVX2/OpenMP Engram eager-prefill + stability pack (on for v3*, off for f4/k5)
+#   CHERRY_PROFILE=auto (default) hybrid AVX2/OpenMP Engram eager-prefill + stability pack (on for v4/v3*, off for f4/k5)
 #                 =on | off       force the pack on or off
+#
+# Optional v4 toggles (default on for SPEC_PROFILE=v4, off for v3/f4/k5):
+#   TREE_SPEC=1 | 0, TREE_SAMPLED_ONLY=1 | 0, TREE_KS=5,7,9
+#   PLD_PROFILE=k32 | k24 | k16 | off, STATIC_COMP_RING=1 | 0
 #
 # Settings come from the environment, or from the file named by SERVE_ENV (default: serve.env next to this script).
 # See serve.env.example. The engine command line follows build_command() in the engine's scripts/launch.sh with
@@ -64,10 +69,11 @@ HARDEN=${HARDEN:-1}
 PIN_DEVICES=${PIN_DEVICES:-1}
 API_KEY_FILE=${API_KEY_FILE:-}
 PUBLISH_ADDR=${PUBLISH_ADDR:-127.0.0.1}
-SPEC_PROFILE=${SPEC_PROFILE:-v3}
+SPEC_PROFILE=${SPEC_PROFILE:-v4}
 ROUTER_PROFILE=${ROUTER_PROFILE:-m16}
 PREFILL_PROFILE=${PREFILL_PROFILE:-pg1}
 CHERRY_PROFILE=${CHERRY_PROFILE:-auto}
+V4_DIR=${V4_DIR:-$HERE/v4/out}
 V3_DIR=${V3_DIR:-$HERE/v3/out}
 CHERRY_DIR=${CHERRY_DIR:-$HERE/cherry/out}
 F4_DIR=${F4_DIR:-$HERE/f4/out}
@@ -106,7 +112,7 @@ eff_cherry() {
   case $CHERRY_PROFILE in
     auto)
       case $SPEC_PROFILE in
-        v3 | v3-stock | v3-k7) echo on ;;
+        v4 | v3 | v3-stock | v3-k7) echo on ;;
         *) echo off ;;
       esac ;;
     on | off) echo "$CHERRY_PROFILE" ;;
@@ -114,12 +120,28 @@ eff_cherry() {
   esac
 }
 
-is_v3_spec() {
-  case $SPEC_PROFILE in v3 | v3-stock | v3-k7) return 0 ;; *) return 1 ;; esac
+eff_tree() {
+  if [ "$SPEC_PROFILE" = v4 ]; then
+    echo "${TREE_SPEC:-1}"
+  else
+    echo 0
+  fi
+}
+
+eff_pld() {
+  if [ "$SPEC_PROFILE" = v4 ]; then
+    echo "${PLD_PROFILE:-k32}"
+  else
+    echo off
+  fi
+}
+
+is_v3_plus() {
+  case $SPEC_PROFILE in v4 | v3 | v3-stock | v3-k7) return 0 ;; *) return 1 ;; esac
 }
 
 check_settings() {
-  local cprof
+  local cprof tprof pprof
   [ -n "$CACHE_ROOT" ] || die "CACHE_ROOT is not set"
   [ -f "$MODEL_DIR/config.json" ] || die "MODEL_DIR='$MODEL_DIR' has no config.json"
   [ -f "$MODEL_DIR/model.safetensors.index.json" ] || die "MODEL_DIR='$MODEL_DIR' has no model.safetensors.index.json"
@@ -127,15 +149,26 @@ check_settings() {
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not found (build it from the engine repository)"
   [ -z "$API_KEY_FILE" ] || [ -r "$API_KEY_FILE" ] || die "API_KEY_FILE=$API_KEY_FILE is not readable"
   case $SPEC_PROFILE in
+    v4)
+      need_set "$V3_DIR" v3 SPEC_PROFILE=f4 _dsv41_kopt.so _dsv41_densew4.so
+      tprof=$(eff_tree); pprof=$(eff_pld)
+      case $tprof in 0|1) ;; *) die "TREE_SPEC must be 0 or 1" ;; esac
+      case $pprof in off|k16|k24|k32) ;; *) die "PLD_PROFILE must be off, k16, k24 or k32" ;; esac
+      if [ "$tprof" = 1 ] || [ "$pprof" != off ]; then
+        local reqs=()
+        [ "$tprof" = 1 ] && reqs+=(_dsv41_tree.so)
+        [ "$pprof" != off ] && reqs+=(_dsv41_pld.so)
+        need_set "$V4_DIR" v4 SPEC_PROFILE=v3 "${reqs[@]}"
+      fi ;;
     v3 | v3-stock | v3-k7)
       need_set "$V3_DIR" v3 SPEC_PROFILE=f4 _dsv41_kopt.so _dsv41_densew4.so ;;
     f4) need_set "$F4_DIR" f4 SPEC_PROFILE=k5 ;;
     k5) ;;
-    *) die "SPEC_PROFILE must be v3, v3-stock, v3-k7, f4 or k5" ;;
+    *) die "SPEC_PROFILE must be v4, v3, v3-stock, v3-k7, f4 or k5" ;;
   esac
   case $ROUTER_PROFILE in
     m16)
-      if ! is_v3_spec; then need_set "$M16_DIR" m16 ROUTER_PROFILE=stock; fi ;;
+      if ! is_v3_plus; then need_set "$M16_DIR" m16 ROUTER_PROFILE=stock; fi ;;
     stock) ;;
     *) die "ROUTER_PROFILE must be m16 or stock" ;;
   esac
@@ -177,6 +210,25 @@ v3_subwidth_spec() {
   elif [ -n "$lo" ]; then echo "$lo:2-9"
   else echo "$hi:2-7"
   fi
+}
+
+# Build PLD subwidth graph spec from capture sizes + PLD widths (20, k32 -> "1,2:2-10;4,8,16,20:2-8;1:17")
+v4_pld_subwidth_spec() {
+  local g=$1 pld_k=$2 widths=$3 lo="" hi="" s out="" pw
+  local IFS=,
+  for s in $g; do
+    if [ "$s" -le 2 ]; then lo+="${lo:+,}$s"; else hi+="${hi:+,}$s"; fi
+  done
+  if [ -n "$lo" ] && [ -n "$hi" ]; then out="$lo:2-10;$hi:2-8"
+  elif [ -n "$lo" ]; then out="$lo:2-10"
+  else out="$hi:2-8"
+  fi
+  for pw in $widths; do
+    if [ "$pw" -gt 9 ] && [ "$pw" -lt "$pld_k" ]; then
+      out+=";1:$((pw + 1))"
+    fi
+  done
+  echo "$out"
 }
 
 # Directories the model dir's symlinks point into (a view links to the base checkpoint and overlay files).
@@ -230,12 +282,14 @@ patch_mounts() {   # DIR SET [EXCLUDE_CSV]
 }
 
 build_command() {
-  local m G shm=8 e root nspec=5 subw penv=() cargs=() cprof idx_logits_mb=32 long_prefill_thr=2048
+  local m G shm=8 e root nspec=5 subw penv=() cargs=() cprof tprof pprof idx_logits_mb=32 long_prefill_thr=2048
   m=$(readlink -f "$MODEL_DIR")
   G=$(capture_sizes "$MAX_NUM_SEQS")
   cprof=$(eff_cherry) || exit 1
+  tprof=$(eff_tree)
+  pprof=$(eff_pld)
   case $SPEC_PROFILE in
-    v3 | v3-stock | v3-k7)
+    v4 | v3 | v3-stock | v3-k7)
       penv=(VLLM_DSPARK_CAUSAL_PREFIX=5
             VLLM_DSV41_KOPT_LIB=/kopt/_dsv41_kopt.so
             VLLM_DSV41_MARKOV_CUDA=1 VLLM_DSV41_MARKOV_NBLK=512
@@ -246,7 +300,7 @@ build_command() {
             VLLM_DSV41_LMHEAD_INT8=both VLLM_DSV41_LMHEAD_INT8_GS=128
             VLLM_DSV41_LMHEAD_INT8_MAX_M=4096 VLLM_DSV41_LMHEAD_INT8_FREE_BF16=1
             VLLM_DSV41_MOE_W2_DYN=1 VLLM_DSV41_MOE_W2_DYN_THRESH=22)
-      if [ "$SPEC_PROFILE" = v3 ]; then
+      if [ "$SPEC_PROFILE" = v4 ] || [ "$SPEC_PROFILE" = v3 ]; then
         nspec=9
         subw=$(v3_subwidth_spec "$G")
         penv+=(VLLM_DSV41_EXT_K=9 VLLM_DSV41_EXT_MAX_CONC=2
@@ -272,6 +326,45 @@ build_command() {
     k5)
       nspec=5; subw="$G:2-5" ;;
   esac
+  if [ "$tprof" = 1 ]; then
+    penv+=(VLLM_DSV41_TREE_SPEC=1
+           "VLLM_DSV41_TREE_SAMPLED_ONLY=${TREE_SAMPLED_ONLY:-1}"
+           VLLM_DSV41_TREE_LIB=/tree/_dsv41_tree.so
+           "VLLM_DSV41_TREE_TEMP=${TREE_TEMP:-1.15}"
+           "VLLM_DSV41_TREE_ALT_PEN=${TREE_ALT_PEN:-0.25}"
+           "VLLM_DSV41_TREE_KS=${TREE_KS:-5,7,9}"
+           "VLLM_DSV41_TREE_SAMPLED_MIN_K=${TREE_SAMPLED_MIN_K:-5}"
+           "VLLM_DSV41_TREE_MIN_LIVE=${TREE_MIN_LIVE:-4}"
+           "VLLM_DSV41_TREE_MASK_SAVE_MS=${TREE_MASK_SAVE_MS:-0.15}")
+  fi
+  if [ "$pprof" != off ]; then
+    local pld_k pld_w eff_w
+    case $pprof in
+      k16) pld_k=16; pld_w=16 ;;
+      k24) pld_k=24; pld_w=16,24 ;;
+      k32) pld_k=32; pld_w=16,32 ;;
+    esac
+    eff_w=${PLD_WIDTHS:-$pld_w}
+    nspec=$pld_k
+    subw=$(v4_pld_subwidth_spec "$G" "$pld_k" "$eff_w")
+    penv+=(VLLM_DSV41_PLD_HYBRID=1
+           "VLLM_DSV41_STATIC_COMP_RING=${STATIC_COMP_RING:-1}"
+           VLLM_DSV41_DSPARK_MAX_K=9
+           "VLLM_DSV41_PLD_MAX_K=$pld_k"
+           "VLLM_DSV41_PLD_WIDTHS=$eff_w"
+           "VLLM_DSV41_PLD_MIN_PROMPT_LEN=${PLD_MIN_PROMPT_LEN:-128}"
+           "VLLM_DSV41_PLD_MIN_N=${PLD_MIN_N:-6}"
+           "VLLM_DSV41_PLD_ENTRY_MIN_N=${PLD_ENTRY_MIN_N:-18}"
+           "VLLM_DSV41_PLD_CONSEC_HITS=${PLD_CONSEC_HITS:-2}"
+           "VLLM_DSV41_PLD_HIGH_RATE_THR=${PLD_HIGH_RATE_THR:-0.77}"
+           "VLLM_DSV41_PLD_HIGH_RATE_EXTRA_N=${PLD_HIGH_RATE_EXTRA_N:-14}"
+           "VLLM_DSV41_PLD_RATE_MARGIN=${PLD_RATE_MARGIN:-1.08}"
+           "VLLM_DSV41_PLD_MIN_ACC_ABS=${PLD_MIN_ACC_ABS:-12}"
+           "VLLM_DSV41_PLD_MIN_AVAIL=${PLD_MIN_AVAIL:-16}"
+           "VLLM_DSV41_PLD_GPU_WINDOW=${PLD_GPU_WINDOW:-65536}"
+           "VLLM_DSV41_PLD_BYPASS_DSPARK=${PLD_BYPASS_DSPARK:-0}"
+           VLLM_DSV41_PLD_LIB=/pld/_dsv41_pld.so)
+  fi
   if [ "$ROUTER_PROFILE" = m16 ]; then penv+=(VLLM_DSV41_ROUTER_M16_NOALIGN=1); fi
   case $PREFILL_PROFILE in
     pg1) penv+=(NCCL_P2P_LEVEL=SYS NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4 VLLM_DSV41_ENGRAM_HOSTFUNC_THREADS=32
@@ -338,19 +431,35 @@ build_command() {
   while read -r root; do
     [ -n "$root" ] && RUN+=(-v "$root:$root:ro")
   done < <(link_roots)
+  local use_v4=0
+  if [ "$SPEC_PROFILE" = v4 ] && { [ "$tprof" = 1 ] || [ "$pprof" != off ]; }; then use_v4=1; fi
   local pset dir mnts excl
-  for pset in v3 f4 m16 pg1 cherry; do
+  for pset in v3 v4 f4 m16 pg1 cherry; do
     excl=""
     case $pset in
       v3)
-        is_v3_spec || continue
+        is_v3_plus || continue
         dir=$V3_DIR
-        [ "$SPEC_PROFILE" = v3 ] || excl="ext_cost_9_c12.json" ;;
+        if [ "$use_v4" = 1 ]; then
+          excl="config_vllm.py,dflash_speculator.py,dspark_speculator.py,dsv41_fixed_policy.py,gpu_model_runner.py,rejection_sampler.py,sparse_swa.py"
+        fi
+        if [ "$SPEC_PROFILE" != v4 ] && [ "$SPEC_PROFILE" != v3 ]; then
+          excl="${excl:+$excl,}ext_cost_9_c12.json"
+        fi ;;
+      v4)
+        [ "$use_v4" = 1 ] || continue
+        dir=$V4_DIR
+        if [ "$tprof" != 1 ]; then
+          excl="_dsv41_tree.so,dsv41_tree_runtime.py,fused_compress_quant_cache.py,sparse_mla.py,indexer_metadata.py,indexer.py,dsv41_attention.py,ampere_attention.py,runtime_model_state.py,engram.py"
+        fi
+        if [ "$pprof" = off ]; then
+          excl="${excl:+$excl,}dsv41_pld.py,_dsv41_pld.so,compressor.py"
+        fi ;;
       f4)
         [ "$SPEC_PROFILE" = f4 ] || continue
         dir=$F4_DIR ;;
       m16)
-        [ "$ROUTER_PROFILE" = m16 ] && ! is_v3_spec || continue
+        [ "$ROUTER_PROFILE" = m16 ] && ! is_v3_plus || continue
         dir=$M16_DIR ;;
       pg1)
         [ "$PREFILL_PROFILE" = pg1 ] || continue
@@ -358,7 +467,8 @@ build_command() {
         [ "$cprof" = on ] && excl="engram_hostfunc.py" ;;
       cherry)
         [ "$cprof" = on ] || continue
-        dir=$CHERRY_DIR ;;
+        dir=$CHERRY_DIR
+        [ "$use_v4" = 1 ] && [ "$tprof" = 1 ] && excl="engram.py" ;;
     esac
     mnts=$(patch_mounts "$dir" "$pset" "$excl") || exit 1
     [ -n "$mnts" ] && mapfile -t -O "${#RUN[@]}" RUN <<<"$mnts"
@@ -385,9 +495,11 @@ stop() {
 }
 
 start() {
-  local cprof
+  local cprof tprof pprof
   check_settings
   cprof=$(eff_cherry) || exit 1
+  tprof=$(eff_tree)
+  pprof=$(eff_pld)
   if [ "$DRY_RUN" = 1 ]; then
     build_command
     printf '%q ' "${RUN[@]}"; echo
@@ -403,7 +515,7 @@ start() {
   fi
   log "power limit of GPUs $GPUS: $(nvidia-smi -i "$GPUS" --query-gpu=power.limit --format=csv,noheader,nounits | tr '\n' ' ')"
   "${RUN[@]}" >/dev/null || { log "FAIL: docker run"; exit 1; }
-  log "started $NAME ($MODEL_DIR, $IMAGE, spec=$SPEC_PROFILE, router=$ROUTER_PROFILE, prefill=$PREFILL_PROFILE, cherry=$cprof) on GPUs $GPUS, $PUBLISH_ADDR:$PORT (harden=$HARDEN, pin_devices=$PIN_DEVICES)"
+  log "started $NAME ($MODEL_DIR, $IMAGE, spec=$SPEC_PROFILE, tree=$tprof, pld=$pprof, router=$ROUTER_PROFILE, prefill=$PREFILL_PROFILE, cherry=$cprof) on GPUs $GPUS, $PUBLISH_ADDR:$PORT (harden=$HARDEN, pin_devices=$PIN_DEVICES)"
   local t0 url; t0=$(date +%s); url="http://$(local_addr):$PORT/health"
   until curl -sf -m 5 "$url" >/dev/null; do
     [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ] || { log "FAIL: container exited (docker logs $NAME)"; exit 1; }
@@ -435,5 +547,5 @@ case $CMD in
   status) status "$R" ;;
   warm) warm ;;
   dry-run) replica "$R"; check_settings; build_command; printf '%q ' "${RUN[@]}"; echo ;;
-  *) sed -n 2,30p "$0"; exit 2 ;;
+  *) sed -n 2,34p "$0"; exit 2 ;;
 esac

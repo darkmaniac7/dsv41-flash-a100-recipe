@@ -1,0 +1,5 @@
+# Extra Python modules added by the v4 patch set (copied directly to out/ and verified by sha256).
+# Destination paths without a leading / are relative to site-packages.
+# name  dest  sha256
+dsv41_tree_runtime.py  vllm/v1/worker/gpu/spec_decode/dspark/dsv41_tree_runtime.py  d44b4c080f8ca561cab82d850f9e59745732f0f893e14d56945bf552b4e6272a
+dsv41_pld.py  vllm/v1/core/sched/dsv41_pld.py  40bd6a58f3e3d67df1feff74c4e0de262e1c249bedf0a0b93f80595ad6d325ec

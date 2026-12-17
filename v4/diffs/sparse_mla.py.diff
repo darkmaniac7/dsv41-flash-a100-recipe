@@ -1,0 +1,105 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/sparse_mla.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds Tree-DSpark ancestor mask and verification metadata propagation for sparse MLA decode.
+sha256 of the original file:     a26158605b2908c55b4c86e1a1ee1700f684778473f1481c54550fdfaabb899a
+sha256 of the file after patch:  3ba4d7d5e6669c06a0a185ce0c8fef2fee6d29aa4abe8a05d44f0b68f71a25c6
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/sparse_mla.py
++++ b/vllm/models/deepseek_v41/sparse_mla.py
+@@ -5,6 +5,8 @@
+ from dataclasses import dataclass
+ from typing import Any, ClassVar
+ 
++import os
++
+ import torch
+ 
+ from vllm.config import VllmConfig
+@@ -221,24 +223,55 @@
+         req_id_per_token = cm.token_to_req_indices(self.req_id_per_token_buffer)
+ 
+         slot_mapping = cm.slot_mapping
++        block_table = cm.block_table_tensor
+         if self.compress_ratio > 1:
+-            local_slots = slot_mapping
+-            if self.pcp_size > 1:
+-                local_slots = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
+-            slot_mapping = get_compressed_slot_mapping(
+-                cm.num_actual_tokens,
+-                local_slots,
+-                cm.query_start_loc,
+-                cm.seq_lens,
+-                cm.block_table_tensor.clamp_(min=0),
+-                int(self.kv_cache_spec.num_states),
+-                self.compress_ratio,
+-                out=self.compressed_slot_mapping_buffer,
+-            )
+-            if self.pcp_size > 1:
+-                slot_mapping = get_pcp_group().all_gather(
+-                    self.compressed_slot_mapping_buffer[: local_slots.numel()], dim=0
++            _tree_done = False
++            if (
++                self.pcp_size == 1
++                and os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1"
++            ):
++                from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++                    get_tree_runtime,
++                )
++                _tr = get_tree_runtime()
++                if (
++                    _tr is not None
++                    and _tr.step_active
++                    and cm.num_reqs == 1
++                    and cm.num_actual_tokens == _tr.step_M
++                ):
++                    cm.block_table_tensor.clamp_(min=0)
++                    self.compressed_slot_mapping_buffer.fill_(-1)
++                    _tr.build_cr2_meta(
++                        cm.seq_lens,
++                        cm.block_table_tensor[:1],
++                        cm.block_table_tensor[:1],
++                        self.compressed_slot_mapping_buffer,
++                        None,
++                        int(self.kv_cache_spec.num_states),
++                        int(self.kv_cache_spec.block_size),
++                    )
++                    slot_mapping = self.compressed_slot_mapping_buffer[: cm.num_actual_tokens]
++                    block_table = cm.block_table_tensor
++                    _tree_done = True
++            if not _tree_done:
++                local_slots = slot_mapping
++                if self.pcp_size > 1:
++                    local_slots = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
++                slot_mapping = get_compressed_slot_mapping(
++                    cm.num_actual_tokens,
++                    local_slots,
++                    cm.query_start_loc,
++                    cm.seq_lens,
++                    cm.block_table_tensor.clamp_(min=0),
++                    int(self.kv_cache_spec.num_states),
++                    self.compress_ratio,
++                    out=self.compressed_slot_mapping_buffer,
+                 )
++                if self.pcp_size > 1:
++                    slot_mapping = get_pcp_group().all_gather(
++                        self.compressed_slot_mapping_buffer[: local_slots.numel()], dim=0
++                    )
+ 
+         return DeepseekV4FlashMLAMetadata(
+             num_reqs=cm.num_reqs,
+@@ -247,7 +280,7 @@
+             num_actual_tokens=cm.num_actual_tokens,
+             query_start_loc=cm.query_start_loc,
+             slot_mapping=slot_mapping,
+-            block_table=cm.block_table_tensor,
++            block_table=block_table,
+             req_id_per_token=req_id_per_token,
+             block_size=self.kv_cache_spec.block_size,
+             topk_tokens=self.topk_tokens,

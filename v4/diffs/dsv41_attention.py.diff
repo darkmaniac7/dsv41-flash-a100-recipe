@@ -1,0 +1,72 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/attention.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Propagates tree verification ancestor masks into DeepSeek-V4.1 attention.
+sha256 of the original file:     6aae74cc5af9837a2293f15a9e83f2d13aa6f1a6983f659a467e1ee3ca439ce4
+sha256 of the file after patch:  37c4cbe4a91350567be194c0ab9c8604b0ce86906cfacfeb861e95349d6a4a97
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/attention.py
++++ b/vllm/models/deepseek_v41/attention.py
+@@ -2053,8 +2053,25 @@
+         attn_metadata = get_forward_context().attn_metadata
+         if isinstance(attn_metadata, dict):
+             indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
++            _tree_rt = None
+             if (
+-                indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
++                os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1"
++                and not torch.cuda.is_current_stream_capturing()
++            ):
++                from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++                    get_tree_runtime,
++                )
++                _tr = get_tree_runtime()
++                if _tr is not None and _tr.step_active:
++                    _tree_rt = _tr
++            _short_ok = (
++                (indexer_metadata.max_seq_len // self.compress_ratio) + _tree_rt.step_M
++                <= self.topk_tokens
++                if _tree_rt is not None
++                else indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
++            )
++            if (
++                _short_ok
+                 and not torch.cuda.is_current_stream_capturing()
+             ):
+                 # candidates num smaller than topk, every candidate is selected
+@@ -2067,14 +2084,21 @@
+                     + indexer_metadata.num_prefill_tokens
+                 )
+                 if num_tokens > 0:
+-                    fill_short_context_topk_indices[(num_tokens,)](
+-                        self.topk_indices_buffer,
+-                        positions,
+-                        TOP_K=self.topk_tokens,
+-                        COMPRESS_RATIO=self.compress_ratio,
+-                        PADDED_TOP_K=triton.next_power_of_2(self.topk_tokens),
+-                        num_warps=8,
+-                    )
++                    if _tree_rt is not None:
++                        _tree_rt.fill_short_context_tree_topk(
++                            self.topk_indices_buffer,
++                            self.topk_tokens,
++                            self.compress_ratio,
++                        )
++                    else:
++                        fill_short_context_topk_indices[(num_tokens,)](
++                            self.topk_indices_buffer,
++                            positions,
++                            TOP_K=self.topk_tokens,
++                            COMPRESS_RATIO=self.compress_ratio,
++                            PADDED_TOP_K=triton.next_power_of_2(self.topk_tokens),
++                            num_warps=8,
++                        )
+                 return None, None, None
+ 
+         if self.owns_k:

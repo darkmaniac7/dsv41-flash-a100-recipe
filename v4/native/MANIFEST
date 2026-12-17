@@ -1,0 +1,4 @@
+# Native SM80 CUDA and C++17 extensions built from source by v4/native/build_native.sh.
+# name  dest  source
+_dsv41_tree.so  /tree/_dsv41_tree.so  dsv41_tree_kernels.cu
+_dsv41_pld.so  /pld/_dsv41_pld.so  dsv41_pld.cpp

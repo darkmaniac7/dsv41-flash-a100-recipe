@@ -1,0 +1,159 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Adds Tree-DSpark branch-aware stochastic rejection sampling and fallback to linear rejection sampling on T=0 / penalty requests.
+sha256 of the original file:     4899ab18e2e8dc8182d244c83d02854d631fcb81c33382d3b2e905e43b190ab1
+sha256 of the file after patch:  79538292fd95a5d02c68cb43a63b1049466b46eb6a987efcda9da979e6b723e9
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -4,6 +4,8 @@
+ from typing import Any
+ 
+ import numpy as np
++import os
++
+ import torch
+ 
+ from vllm.config import SpeculativeConfig
+@@ -146,9 +148,25 @@
+         num_logits,
+         BLOCK_SIZE=BLOCK_SIZE,
+     )
++    gate = _ACTIVE_CONF_MASK_GATE
++    if (
++        gate is not None
++        and gate.mask_active
++        and draft_sampled.shape[0] == expanded_local_pos.shape[0]
++    ):
++        dead = expanded_local_pos > gate.live_req[expanded_idx_mapping, gate.mask_k_sched]
++        draft_sampled.masked_fill_(dead, -1)
+     return draft_sampled, pos
+ 
+ 
++_ACTIVE_CONF_MASK_GATE = None
++
++
++def set_active_conf_mask_gate(gate) -> None:
++    global _ACTIVE_CONF_MASK_GATE
++    _ACTIVE_CONF_MASK_GATE = gate
++
++
+ class RejectionSampler:
+     def __init__(
+         self,
+@@ -445,6 +463,108 @@
+         # that num_nans is computed before applying penalties and temperature.
+         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+ 
++        if os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1":
++            from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++                get_tree_runtime,
++            )
++            _tr = get_tree_runtime()
++            _pen_active = False
++            if input_batch.num_reqs == 1:
++                _ps = getattr(self.sampler, "penalties_state", None)
++                if _ps is not None:
++                    _r0 = int(input_batch.idx_mapping_np[0])
++                    try:
++                        _up = getattr(_ps, "use_penalty", None)
++                        _pen_active = (
++                            (_up is not None and bool(_up[_r0]))
++                            or float(_ps.repetition_penalty.np[_r0]) != 1.0
++                            or float(_ps.frequency_penalty.np[_r0]) != 0.0
++                            or float(_ps.presence_penalty.np[_r0]) != 0.0
++                        )
++                    except Exception:
++                        _pen_active = True
++                if not _pen_active and os.environ.get("VLLM_DSV41_TREE_SAMPLED_ONLY", "0") == "1":
++                    _ss = getattr(self.sampler, "sampling_states", None)
++                    if _ss is None:
++                        _pen_active = True
++                    else:
++                        try:
++                            _pen_active = float(_ss.temperature.np[_r0]) <= 0.0
++                        except Exception:
++                            _pen_active = True
++            if (
++                _tr is not None
++                and _tr.step_active
++                and input_batch.num_reqs == 1
++                and logits.shape[0] == _tr.step_M
++                and invalid_drafts is None
++                and not _pen_active
++            ):
++                M = _tr.step_M
++                pos = input_batch.positions[:M]
++                draft_ids = input_batch.input_ids[:M]
++                processed_logits = self.sampler.apply_sampling_params(
++                    logits,
++                    input_batch.expanded_idx_mapping[:M],
++                    input_batch.idx_mapping,
++                    input_batch.idx_mapping_np,
++                    pos,
++                    draft_ids,
++                    input_batch.expanded_local_pos[:M],
++                    input_batch.seq_lens_cpu_upper_bound.numpy(),
++                )
++                r0 = int(input_batch.idx_mapping_np[0])
++                temp_val = float(self.sampler.sampling_states.temperature.np[r0])
++                if temp_val == 0.0:
++                    y_per_node = processed_logits.argmax(dim=-1)
++                else:
++                    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
++                    apply_temp = not bool(self.sampler.needs_logits_processing[r0])
++                    y_per_node = gumbel_sample(
++                        processed_logits,
++                        input_batch.expanded_idx_mapping[:M],
++                        self.sampler.sampling_states.temperature.gpu,
++                        self.sampler.sampling_states.seeds.gpu,
++                        pos,
++                        apply_temperature=apply_temp,
++                        is_drafting=False,
++                        use_fp64=self.sampler.use_fp64_gumbel,
++                    )
++                sampled = torch.full(
++                    (1, self.num_speculative_steps + 1),
++                    -1,
++                    dtype=torch.int64,
++                    device=logits.device,
++                )
++                num_sampled = torch.empty(1, dtype=torch.int32, device=logits.device)
++                num_rejected = torch.empty(1, dtype=torch.int32, device=logits.device)
++                _tr.run_tree_rejection_sample(
++                    y_per_node, draft_ids, sampled, num_sampled, num_rejected
++                )
++                logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
++                logprobs_tensors = None
++                if logprobs_dims is not None:
++                    use_processed = self.sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
++                    lp_src = processed_logits if use_processed else logits
++                    win_logits = lp_src[_tr.win_nodes_gpu[:M]]
++                    logprobs_tensors = self._get_logprobs_tensors(
++                        sampled,
++                        num_sampled,
++                        win_logits,
++                        input_batch.cu_num_logits,
++                        input_batch.cu_num_logits_np,
++                        input_batch.expanded_idx_mapping[:M],
++                        logprobs_dims,
++                    )
++                return SamplerOutput(
++                    sampled_token_ids=sampled,
++                    logprobs_tensors=logprobs_tensors,
++                    num_nans=num_nans,
++                    num_sampled=num_sampled,
++                    num_rejected=num_rejected,
++                    sampling_mask_tensors=None,
++                )
++
+         draft_sampled, pos = gather_draft_sampled(
+             input_batch.input_ids,
+             input_batch.positions,

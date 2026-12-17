@@ -1,0 +1,72 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Applies tree verification ancestor masking in SM80 specialized decode attention.
+sha256 of the original file:     4d6199743aa6fbe2d5fdeaa2e21af788d9b66972a5f6dc91b4be9ece0d6ef2f2
+sha256 of the file after patch:  59215f09423bb07f6f08c89750a3fcfba6b0754b08fbcc4b7927347c44cf9399
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py
+@@ -841,9 +841,25 @@
+             if indexer is None:
+                 return None, None, None
+             indexer_metadata = cast(Any, attn_metadata[indexer.k_cache.prefix])
++            _tree_rt = None
+             if (
+-                indexer_metadata.max_seq_len // indexer.compress_ratio
++                os.environ.get("VLLM_DSV41_TREE_SPEC", "0") == "1"
++                and not torch.cuda.is_current_stream_capturing()
++            ):
++                from vllm.v1.worker.gpu.spec_decode.dspark.dsv41_tree_runtime import (
++                    get_tree_runtime,
++                )
++                _tr = get_tree_runtime()
++                if _tr is not None and _tr.step_active:
++                    _tree_rt = _tr
++            _short_ok = (
++                (indexer_metadata.max_seq_len // indexer.compress_ratio) + _tree_rt.step_M
+                 <= indexer.topk_tokens
++                if _tree_rt is not None
++                else indexer_metadata.max_seq_len // indexer.compress_ratio <= indexer.topk_tokens
++            )
++            if (
++                _short_ok
+                 and not torch.cuda.is_current_stream_capturing()
+             ):
+                 if indexer.owns_k:
+@@ -854,14 +870,21 @@
+                     + indexer_metadata.num_prefill_tokens
+                 )
+                 if num_tokens > 0:
+-                    fill_short_context_topk_indices[(num_tokens,)](
+-                        indexer.topk_indices_buffer,
+-                        positions,
+-                        TOP_K=indexer.topk_tokens,
+-                        COMPRESS_RATIO=indexer.compress_ratio,
+-                        PADDED_TOP_K=triton.next_power_of_2(indexer.topk_tokens),
+-                        num_warps=8,
+-                    )
++                    if _tree_rt is not None:
++                        _tree_rt.fill_short_context_tree_topk(
++                            indexer.topk_indices_buffer,
++                            indexer.topk_tokens,
++                            indexer.compress_ratio,
++                        )
++                    else:
++                        fill_short_context_topk_indices[(num_tokens,)](
++                            indexer.topk_indices_buffer,
++                            positions,
++                            TOP_K=indexer.topk_tokens,
++                            COMPRESS_RATIO=indexer.compress_ratio,
++                            PADDED_TOP_K=triton.next_power_of_2(indexer.topk_tokens),
++                            num_warps=8,
++                        )
+                 return None, None, None
+             if indexer.owns_k:
+                 indexer._produce_k(latent, positions, self.indexer_rotary_emb)

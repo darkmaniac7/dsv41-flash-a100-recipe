@@ -1,0 +1,98 @@
+v4 Tree-DSpark + PLD + static compressor ring pack for DeepSeek-V4.1-Flash-1214 on the dsv41-sm80-hostkv engine.
+
+Modified file: vllm/config/vllm.py
+  as shipped in the engine image built from github.com/domrockt/dsv41-sm80-hostkv at commit d79c4c9
+  (dsv41-sm80-hostkv / canoziia/vllm-sm80 / vLLM code, Apache License 2.0).
+Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
+Apache License 2.0.
+What changed:
+  Extends speculative token validation for dynamic Tree-DSpark (K=5,7,9) and PLD hybrid widths (up to K=32).
+sha256 of the original file:     d2d02052b5d5e86a951230cca9e6b8fff44c955a05e56c3dad099c5c23b3deae
+sha256 of the file after patch:  294b0596ff4334cfd0dae133d455c5db9888877d18ccd6a93914240d44ca1118
+Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
+
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -792,6 +792,41 @@
+         speculative_config = self.speculative_config
+         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
+         if (
++            os.environ.get("VLLM_DSV41_DYN_DRAFT_BLOCK", "0") == "1"
++            and speculative_config is not None
++            and speculative_config.method == "dspark"
++            and num_new_sampled_tokens > 0
++        ):
++            base_k = int(os.environ.get("VLLM_DSV41_DYN_DRAFT_BASE_K", "7") or 7)
++            ext_max_conc = max(
++                1, int(os.environ.get("VLLM_DSV41_EXT_MAX_CONC", "2") or 2)
++            )
++            if os.environ.get("VLLM_DSV41_PLD_HYBRID", "0").strip().lower() in (
++                "1", "true", "on", "yes"
++            ):
++                from vllm.v1.core.sched.dsv41_pld import (
++                    pld_discrete_widths,
++                    pld_dspark_max_k,
++                )
++
++                dspark_k = pld_dspark_max_k(self.num_speculative_tokens)
++                qlens = {base_k + num_new_sampled_tokens: max_num_seqs}
++                if dspark_k > base_k:
++                    qlens[dspark_k + num_new_sampled_tokens] = min(
++                        ext_max_conc, max_num_seqs
++                    )
++                for pw in pld_discrete_widths(self.num_speculative_tokens):
++                    if pw > dspark_k:
++                        qlens[pw + num_new_sampled_tokens] = 1
++                if decode_query_len not in qlens:
++                    qlens[decode_query_len] = 1
++                return qlens
++            if 0 < base_k < self.num_speculative_tokens:
++                return {
++                    base_k + num_new_sampled_tokens: max_num_seqs,
++                    decode_query_len: min(ext_max_conc, max_num_seqs),
++                }
++        if (
+             speculative_config is None
+             or not speculative_config.uses_dynamic_speculative_decoding()
+             or num_new_sampled_tokens <= 0
+@@ -843,6 +878,18 @@
+         of `decode_query_len` tokens each, within the decode token budget."""
+         max_requests = self.compilation_config.max_decode_cudagraph_capture_requests
+         assert max_requests is not None
++        if (
++            os.environ.get("VLLM_DSV41_PLD_HYBRID", "0").strip().lower()
++            in ("1", "true", "on", "yes")
++            and self.speculative_config is not None
++            and self.speculative_config.method == "dspark"
++        ):
++            from vllm.v1.core.sched.dsv41_pld import pld_dspark_max_k
++
++            decode_query_len = min(
++                decode_query_len,
++                1 + pld_dspark_max_k(self.num_speculative_tokens),
++            )
+         max_tokens = min(
+             max_requests * decode_query_len,
+             self.scheduler_config.max_num_batched_tokens,
+@@ -3519,7 +3566,20 @@
+             )
+             if (
+                 not current_platform.is_device_capability_family(80)
+-                or spec_config.num_speculative_tokens != 5
++                or spec_config.num_speculative_tokens not in (
++                    5,
++                    *range(
++                        6,
++                        1
++                        + max(
++                            int(os.environ.get("VLLM_DSV41_EXT_K", "5") or 5),
++                            int(os.environ.get("VLLM_DSV41_PLD_MAX_K", "32") or 32)
++                            if os.environ.get("VLLM_DSV41_PLD_HYBRID", "0").strip().lower()
++                            in ("1", "true", "on", "yes")
++                            else 5,
++                        ),
++                    ),
++                )  # F4/PLD: K>5 with VLLM_DSV41_EXT_K or VLLM_DSV41_PLD_HYBRID
+                 or spec_config.draft_sample_method != "greedy"
+                 or not valid_pp_tp_dcp
+                 or (

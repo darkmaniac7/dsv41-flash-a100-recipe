@@ -1,8 +1,47 @@
 # Changelog
 
-The goal of this recipe is the fastest DeepSeek-V4.1-Flash on 4x A100 80GB. Every serving change that passes our gates
+This recipe tunes DeepSeek-V4.1-Flash serving throughput on 4x A100 80GB. Every serving change that passes our gates
 (speed against the previous setup measured in the same window, output drift and evals against it, stability under load)
 goes into the repository with a dated entry here. Numbers are for one replica (4 GPUs).
+
+## 2026-12-17: v4 stack (sampled-only Tree-DSpark, Prompt-Lookup Copy Drafts k=32, static compressor rings)
+
+- **What:**
+  - **Sampled-only `Tree-DSpark` speculative decoding** (`v4/diffs/`, `v4/extra/dsv41_tree_runtime.py`,
+    `v4/native/dsv41_tree_kernels.cu` -> `_dsv41_tree.so`): engages only on sampled (`T > 0`) decode steps
+    (`TREE_SPEC=1`, `TREE_SAMPLED_ONLY=1`, `TREE_KS=5,7,9`, `TREE_TEMP=1.15`, `TREE_ALT_PEN=0.25`,
+    `TREE_MIN_LIVE=4`, `TREE_MASK_SAVE_MS=0.15`) using CUDA-graph-capturable symmetric-memory P2P Markov beam
+    expansion, parallel warp-ballot sparse-indexer tail masks, and tree-branch stochastic verification. Greedy
+    (`T = 0`) requests and requests using sampling penalties bypass tree verification automatically onto the linear
+    `v3` path.
+  - **Prompt-Lookup Copy Drafts (`PLD k=32`)** (`v4/extra/dsv41_pld.py`, `v4/native/dsv41_pld.cpp` -> `_dsv41_pld.so`):
+    prompt-only longest-suffix-first recency-biased n-gram index (GPU 64K window + C++17 fallback above 64K) proposing
+    up to 32 copy-draft tokens (`PLD_PROFILE=k32`, `PLD_WIDTHS=16,32`) on code edits, rewrites, and copy-heavy
+    generations while handing back to `DSpark` (`K=9`) outside copy spans.
+  - **Static ratio-2 compressor rings** (`VLLM_DSV41_STATIC_COMP_RING=1`, `v4/diffs/compressor.py.diff`, `15.75 MiB`):
+    bounds KV compression scratch so `num_speculative_tokens=32` keeps the full **`2.61M`-token (`2.49x 1M`, `25,593`
+    blocks) GPU KV cache** on 4x A100 80GB.
+  - **Profiles & unchanged overlays:** `SPEC_PROFILE=v4` is now the default (pair with the unchanged `S4b` drafter
+    overlay `overlay-s4b-drafter.safetensors`, sha256 `51be6a5f...`). `SPEC_PROFILE=v3` is a byte-identical rollback to
+    the prior `v3` stack; `SPEC_PROFILE=v3-stock` remains the zero-drafter-overlay profile; `f4` and `k5` rollbacks
+    remain intact.
+- **Measured vs `v3` (same 4x A100 80GB PCIe quad, 300 W, HBM OC + +200 MHz core, pure TP=4):**
+  - **Sampled `T=1.0` real coding-agent traffic (primary `v4` win):** **`+6.9%` token-weighted** (`351 -> 376 tok/s`)
+    and **`+5.6%` paired per-request** (95% CI `[+2.7%, +9.0%]`, `32/36` requests faster across 5 repeats on a private
+    36-request 22K-52K coding-agent benchmark).
+  - **Sampled short prompts (`T=1.0`, 5 seeds):** **`+3.3%` overall**, including **`+6.6%` sampled Python**
+    (`489 -> 521 tok/s`), **`+4.1%` sampled prose** (`306 -> 318 tok/s`), and **`+3.1%` multi-prompt prose**
+    (`212 -> 218 tok/s`).
+  - **Whole-file code edits & rewrites (`PLD k=32`):** `edit_py` **`+20.8%`** (`731 -> 883 tok/s`), `rewrite_go`
+    **`+27.2%`** (`752 -> 957 tok/s`), 87-prompt edit suite **`+6.7%`** (`497 -> 530 tok/s`), synthetic copy suite
+    **`+22.7%`** (`473 -> 581 tok/s`, single-prompt peaks up to `1.3K tok/s`).
+  - **Greedy `T=0` benchmarks & long-context prefill (unchanged vs `v3`):** greedy single-prompt benchmarks
+    (`~600 tok/s` Python 1x512, `860-870` structured, `334` prose) and long-context prefill (`~10.2K` 512K / `~9.3K` 1M
+    3/3 needles) are unchanged vs `v3` (Tree engages only on sampled `T > 0` requests; static compressor rings preserve
+    KV capacity rather than accelerating prefill).
+- **Quality & memory:** `KL64 = 0.0171` (`top1 = 97.43%`, unchanged vs `v3`); GPU KV cache `25,593` blocks / `2.61M`
+  tokens (`2.49x 1M`); peak VRAM `79.22 GiB` (`+108 MiB` vs `v3`); `0` OOM, `0` Xids, `0` ECC errors.
+- Details: [README, v4 stack: Tree-DSpark, Prompt-Lookup Copy Drafts, and static compressor rings](README.md#v4-stack-tree-dspark-prompt-lookup-copy-drafts-and-static-compressor-rings).
 
 ## 2026-12-16: v3 decode stack, S4b drafter overlay, and hybrid Engram prefill + stability pack (now the defaults)
 
@@ -10,7 +49,7 @@ goes into the repository with a dated entry here. Numbers are for one replica (4
   - **`v3` decode stack** (`v3/diffs/`, `v3/extra/`, `v3/native/` built from source by `build_engine_patches.sh`):
     L2-streaming CUDA `markov_gemv_blockmax` for `B=1`, 1-launch 3-layer DSpark context KV RMSNorm/RoPE/MXFP8 insert,
     fused Triton SWA decode metadata, lock-free `S=1` TP4 `M=17..64` `ksplit_nobarrier` decode GEMM configs, thin decode
-    gather thresholds (`4096 B` / `16` rows), bit-exact GPU-dynamic MoE W2 tile selection (`w2_dyn2_fsum`), sign-magnitude
+    gather thresholds (`4096 B` / `16` rows), exact-numerics GPU-dynamic MoE W2 tile selection (`w2_dyn2_fsum`), sign-magnitude
     INT8 group-128 shared `lm_head` (`FREE_BF16=1`, `MAX_M=4096`, freeing the BF16 head before KV reservation), zero-sync
     device-side `is_padding` confidence-gated verification masking, and per-request dynamic `K=7/9` draft blocks (`L=9`
     graphs captured only for `n <= 2`).
