@@ -31,6 +31,8 @@
 # Optional v4 toggles (default on for SPEC_PROFILE=v4, off for v3/f4/k5):
 #   TREE_SPEC=1 | 0, TREE_SAMPLED_ONLY=1 | 0, TREE_KS=5,7,9
 #   PLD_PROFILE=k32 | k24 | k16 | off, STATIC_COMP_RING=1 | 0
+#   GEN_TOP_P=0.95 | off (sets --override-generation-config={"temperature":1.0,"top_p":...} on v4; off on v3/f4/k5)
+#   WARM_PTE=1 | 0 (default 1: run one 64K warmup prefill after /health to populate /engram-shm PTEs)
 #
 # Settings come from the environment, or from the file named by SERVE_ENV (default: serve.env next to this script).
 # See serve.env.example. The engine command line follows build_command() in the engine's scripts/launch.sh with
@@ -79,6 +81,7 @@ CHERRY_DIR=${CHERRY_DIR:-$HERE/cherry/out}
 F4_DIR=${F4_DIR:-$HERE/f4/out}
 M16_DIR=${M16_DIR:-$HERE/m16/out}
 PG1_DIR=${PG1_DIR:-$HERE/pg1/out}
+WARM_PTE=${WARM_PTE:-1}
 DRY_RUN=${DRY_RUN:-0}
 [ "$PUBLISH_ADDR" = localhost ] && PUBLISH_ADDR=127.0.0.1
 START_TIMEOUT_S=${START_TIMEOUT_S:-3600}
@@ -133,6 +136,14 @@ eff_pld() {
     echo "${PLD_PROFILE:-k32}"
   else
     echo off
+  fi
+}
+
+eff_gen_top_p() {
+  if [ "$SPEC_PROFILE" = v4 ]; then
+    echo "${GEN_TOP_P:-0.95}"
+  else
+    echo "${GEN_TOP_P:-off}"
   fi
 }
 
@@ -282,12 +293,13 @@ patch_mounts() {   # DIR SET [EXCLUDE_CSV]
 }
 
 build_command() {
-  local m G shm=8 e root nspec=5 subw penv=() cargs=() cprof tprof pprof idx_logits_mb=32 long_prefill_thr=2048
+  local m G shm=8 e root nspec=5 subw penv=() cargs=() cprof tprof pprof gtopp idx_logits_mb=32 long_prefill_thr=2048
   m=$(readlink -f "$MODEL_DIR")
   G=$(capture_sizes "$MAX_NUM_SEQS")
   cprof=$(eff_cherry) || exit 1
   tprof=$(eff_tree)
   pprof=$(eff_pld)
+  gtopp=$(eff_gen_top_p)
   case $SPEC_PROFILE in
     v4 | v3 | v3-stock | v3-k7)
       penv=(VLLM_DSPARK_CAUSAL_PREFIX=5
@@ -421,6 +433,9 @@ build_command() {
     local devs; devs=$(device_args) || exit 1
     [ -n "$devs" ] && mapfile -t -O "${#RUN[@]}" RUN <<<"$devs"
   fi
+  if [ "$gtopp" != off ]; then
+    args+=("--override-generation-config={\"temperature\":1.0,\"top_p\":$gtopp}")
+  fi
   local xe=() xa=()
   read -ra xe <<<"$EXTRA_ENV"; env+=("${xe[@]}")
   read -ra xa <<<"$EXTRA_ARGS"; args+=("${xa[@]}")
@@ -484,6 +499,42 @@ warm() {
   log "Engram tables read into the page cache in $(($(date +%s) - t0)) s"
 }
 
+warm_pte() {
+  [ "$WARM_PTE" = 1 ] || return 0
+  local addr res
+  addr=$(local_addr)
+  res=$(python3 - "$addr" "$PORT" "$SERVED_MODEL_NAME" <<'PYEOF'
+import json, os, sys, time, urllib.request
+addr, port, model = sys.argv[1], sys.argv[2], sys.argv[3]
+chunk = "DeepSeek Engram PTE warmup sequence alpha beta gamma delta epsilon zeta eta theta. "
+prompt = (chunk * 3600) + "Reply OK."
+body = {
+    "model": model,
+    "messages": [{"role": "user", "content": prompt}],
+    "max_tokens": 1,
+    "temperature": 0.0,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+headers = {"Content-Type": "application/json"}
+api_key = os.environ.get("VLLM_API_KEY", "")
+if api_key:
+    headers["Authorization"] = f"Bearer {api_key}"
+t0 = time.perf_counter()
+req = urllib.request.Request(
+    f"http://{addr}:{port}/v1/chat/completions",
+    data=json.dumps(body).encode(),
+    headers=headers,
+)
+with urllib.request.urlopen(req, timeout=180) as r:
+    dt = time.perf_counter() - t0
+    d = json.loads(r.read().decode())
+    pt = d.get("usage", {}).get("prompt_tokens", 0)
+    print(f"HTTP {r.status} prompt_tokens={pt} in {dt:.2f}s ({pt/max(dt,1e-6):.0f} tok/s)")
+PYEOF
+  ) || { log "WARN: warm_pte failed (continuing)"; return 0; }
+  log "PTE warmed (64K): $res"
+}
+
 stop() {
   if docker container inspect "$NAME" >/dev/null 2>&1; then
     log "stopping $NAME"
@@ -524,6 +575,7 @@ start() {
   done
   log "/health OK after $(($(date +%s) - t0)) s"
   warm   # the checkpoint load streamed ~476 GB through the page cache and pushed the tables out
+  warm_pte
   date '+%F %T' >"$STATE_DIR/$R.ready"
   log "READY $NAME on $PUBLISH_ADDR:$PORT"
 }

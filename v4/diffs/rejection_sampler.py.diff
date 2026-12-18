@@ -6,9 +6,9 @@ Modified file: vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
 Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
 Apache License 2.0.
 What changed:
-  Adds Tree-DSpark branch-aware stochastic rejection sampling and fallback to linear rejection sampling on T=0 / penalty requests.
+  Adds Tree-DSpark branch-aware stochastic rejection sampling and fail-closed fallback to linear rejection sampling on T=0 / penalty / bad_words / allowed_token_ids requests.
 sha256 of the original file:     4899ab18e2e8dc8182d244c83d02854d631fcb81c33382d3b2e905e43b190ab1
-sha256 of the file after patch:  79538292fd95a5d02c68cb43a63b1049466b46eb6a987efcda9da979e6b723e9
+sha256 of the file after patch:  4a4dc8430eab9d15ca0447be018b3c9f5d32c9f9b839711e08824ae373ac8a60
 Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
 
 --- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
@@ -48,7 +48,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
  class RejectionSampler:
      def __init__(
          self,
-@@ -445,6 +463,108 @@
+@@ -445,6 +463,122 @@
          # that num_nans is computed before applying penalties and temperature.
          num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
  
@@ -59,9 +59,9 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
 +            _tr = get_tree_runtime()
 +            _pen_active = False
 +            if input_batch.num_reqs == 1:
++                _r0 = int(input_batch.idx_mapping_np[0])
 +                _ps = getattr(self.sampler, "penalties_state", None)
 +                if _ps is not None:
-+                    _r0 = int(input_batch.idx_mapping_np[0])
 +                    try:
 +                        _up = getattr(_ps, "use_penalty", None)
 +                        _pen_active = (
@@ -72,6 +72,20 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
 +                        )
 +                    except Exception:
 +                        _pen_active = True
++                if not _pen_active:
++                    for _lp in getattr(self.sampler, "logits_processors", ()) or ():
++                        try:
++                            _nbw = getattr(_lp, "num_bad_words", None)
++                            if _nbw is not None and int(_nbw.np[_r0]) > 0:
++                                _pen_active = True
++                                break
++                            _nat = getattr(_lp, "num_allowed_token_ids", None)
++                            if _nat is not None and int(_nat.np[_r0]) > 0:
++                                _pen_active = True
++                                break
++                        except Exception:
++                            _pen_active = True
++                            break
 +                if not _pen_active and os.environ.get("VLLM_DSV41_TREE_SAMPLED_ONLY", "0") == "1":
 +                    _ss = getattr(self.sampler, "sampling_states", None)
 +                    if _ss is None:

@@ -9,17 +9,23 @@ of the model, either as a 1.7 GB overlay on top of the official checkpoint or as
 [full checkpoint](https://huggingface.co/darkmaniac7/DeepSeek-V4.1-Flash-1214-OpenUncensored) that is ready to serve.
 
 **Latest changes** ([CHANGELOG](CHANGELOG.md)):
-- **2026-12-17 ([`v4` stack: sampled-only Tree-DSpark, Prompt-Lookup Copy Drafts `k=32`, and static compressor rings](#v4-stack-tree-dspark-prompt-lookup-copy-drafts-and-static-compressor-rings), now the default):**
-  layers sampled-only `Tree-DSpark` (`T > 0`, `KS=5,7,9`, automatic linear bypass on greedy `T=0` and penalty requests),
-  `PLD k=32` copy drafts, and static ratio-2 compressor rings on top of `v3` (using the unchanged `S4b` drafter
-  overlay). Real sampled `T=1.0` coding-agent traffic gains **`+6.9%` token-weighted** (`351 -> 376 tok/s`) / **`+5.6%`
-  paired** (95% CI `[+2.7%, +9.0%]`, `32/36` requests faster across 5 repeats on a private 36-request 22K-52K
-  coding-agent benchmark), sampled short prompts gain **`+3.3%`** (`+6.6%` Python `489 -> 521`), and whole-file code
-  edits/rewrites gain **`+20.8%` to `+27.2%`** (`edit_py` `731 -> 883`, `rewrite_go` `752 -> 957`, 87-prompt edit suite
-  `+6.7%`, synthetic copy suite `+22.7%` with peaks up to `1.3K tok/s`) while preserving the full **`2.61M`-token
-  (`2.49x 1M`, `25,593` blocks) GPU KV cache** (`79.22 GiB` peak VRAM, `KL64 = 0.0171` / `top1 = 97.43%`). Greedy `T=0`
-  benchmarks (`~600` Python 1x512, `860-870` structured, `334` prose) and long-context prefill (`~10.2K` 512K / `~9.3K`
-  1M 3/3 needles) are unchanged vs `v3`. `SPEC_PROFILE=v3` is a byte-identical rollback.
+- **2026-12-17 ([`v4` / `v4.1` stack: sampled-only Tree-DSpark, Prompt-Lookup Copy Drafts `k=32`, static compressor rings, and `top_p=0.95` defaults](#v4-stack-tree-dspark-prompt-lookup-copy-drafts-and-static-compressor-rings), now the default):**
+  layers sampled-only `Tree-DSpark` (`T > 0`, `KS=5,7,9`, automatic fail-closed linear bypass on greedy `T=0`, sampling
+  penalties, `bad_words`, and `allowed_token_ids`), `PLD k=32` copy drafts, static ratio-2 compressor rings,
+  DeepSeek-recommended sampling defaults (`temperature=1.0, top_p=0.95` via `generation_config.json` +
+  `GEN_TOP_P=0.95`, preserving explicit client overrides), and automatic post-boot 64K Engram PTE warmup (`WARM_PTE=1`)
+  on top of `v3` (using the unchanged `S4b` drafter overlay). Real sampled `T=1.0` coding-agent traffic gains
+  **`+6.9%` token-weighted** (`351 -> 376 tok/s`) / **`+5.6%` paired** (95% CI `[+2.7%, +9.0%]`, `32/36` requests faster
+  across 5 repeats on a private 36-request 22K-52K coding-agent benchmark), with the `top_p=0.95` default adding another
+  **`+3.5%`** on sampled coding-agent traffic (`369 -> 382 tok/s` across 5 interleaved repeats) and **`+1.1%`** on
+  sampled short prompts (`263 -> 266 tok/s`, on top of `+3.3%` from `v4`). Whole-file code edits/rewrites gain
+  **`+20.8%` to `+27.2%`** (`edit_py` `731 -> 883`, `rewrite_go` `752 -> 957`, 87-prompt edit suite `+6.7%`, synthetic
+  copy suite `+22.7%` with peaks up to `1.3K tok/s`) while preserving the full **`2.61M`-token (`2.49x 1M`, `25,593`
+  blocks) GPU KV cache** (`79.22 GiB` peak VRAM, `KL64 = 0.0171` / `top1 = 97.43%`). Multi-workload stability soak
+  verified across high concurrency, 512K/1M needles, penalties/constraints, structured outputs, and mid-stream
+  disconnects with zero KV leaks and zero errors. Greedy `T=0` benchmarks (`~600` Python 1x512, `860-870` structured,
+  `334` prose) and long-context prefill (`~10.2K` 512K / `~9.3K` 1M 3/3 needles) are unchanged vs `v3`. `SPEC_PROFILE=v3`
+  is a byte-identical rollback.
 - **2026-12-16 ([`v3` decode stack, `S4b` drafter overlay, and hybrid Engram prefill](#v3-decode-stack-s4b-drafter-and-hybrid-engram-prefill)):**
   `decode.py` 1x512 reaches **602.8 tok/s** with the optional `S4b` drafter overlay (`SPEC_PROFILE=v3`, +10.1% vs
   `F4 + m16 + PG1`; **596.6 tok/s** on `v3-stock` with zero drafter overlay), structured output **869.1 tok/s** (+31.0%),
@@ -42,7 +48,7 @@ CPU prefill and stability patches adapted from [HalfVulpes/Deepinfer-SM80](https
 |---|---|
 | [`serve.sh`](serve.sh), [`serve.env.example`](serve.env.example) | launcher: hardened `docker run`, Engram warm-up, health wait; one replica by default, a second one for 8 GPUs |
 | [`haproxy.cfg`](haproxy.cfg) | optional front door: client allow-list, admin route blocked; "balance first" over two replicas on 8 GPUs |
-| [`build_ou_view.py`](build_ou_view.py), [`ou-index-delta.json`](ou-index-delta.json), [`s4b-index-delta.json`](s4b-index-delta.json) | builds zero-copy symlink model views for the OpenUncensored overlay, the `S4b` drafter overlay, or both; can also recompute the OU overlay from public inputs |
+| [`build_ou_view.py`](build_ou_view.py), [`ou-index-delta.json`](ou-index-delta.json), [`s4b-index-delta.json`](s4b-index-delta.json), [`generation_config.json`](generation_config.json) | builds zero-copy symlink model views for the OpenUncensored overlay, the `S4b` drafter overlay, or both (including DeepSeek-recommended `generation_config.json`); can also recompute the OU overlay from public inputs |
 | [`build_engine_patches.sh`](build_engine_patches.sh), [`v4/`](v4), [`v3/`](v3), [`cherry/`](cherry), [`f4/`](f4), [`m16/`](m16), [`pg1/`](pg1) | standalone engine patch sets with MANIFESTs and native CUDA/C++ sources, plus the script that verifies, patches, and compiles them from your engine image |
 | [`systemd/dsv41-replica@.service`](systemd/dsv41-replica@.service) | example unit, one instance per replica |
 | [`bench/`](bench/README.md) | how the numbers below were measured |
@@ -234,8 +240,9 @@ overlay.*
      `TREE_TEMP=1.15`, `TREE_ALT_PEN=0.25`, `TREE_MIN_LIVE=4`, `TREE_MASK_SAVE_MS=0.15`).
    - Uses CUDA-graph-capturable symmetric-memory P2P Markov beam expansion, parallel warp-ballot sparse-indexer tail
      masks, and tree-branch stochastic verification to recover acceptance under real `T=1.0` sampling.
-   - Requests running at `T=0` (greedy) or using sampling penalties take an automatic per-request linear bypass onto the
-     `v3` linear verification path, leaving greedy single-prompt decode behavior unchanged.
+   - Requests running at `T=0` (greedy) or setting sampling penalties, `bad_words`, or `allowed_token_ids` take an
+     automatic fail-closed per-request linear bypass onto the `v3` linear verification path, leaving greedy
+     single-prompt decode and constrained generation behavior unchanged.
 2. **Prompt-Lookup Copy Drafts (`PLD k=32`, `v4/native/dsv41_pld.cpp` -> `_dsv41_pld.so`, `v4/extra/dsv41_pld.py`):**
    - Prompt-only longest-suffix-first recency-biased n-gram index (64K GPU window plus C++17 index fallback above 64K)
      that switches to `k=16` / `k=32` copy drafts (`PLD_PROFILE=k32`, `PLD_WIDTHS=16,32`) during whole-file edits,
@@ -244,6 +251,16 @@ overlay.*
    - Replaces dynamic per-spec-width compression scratch growth with fixed `15.75 MiB` static compressor rings so
      `num_speculative_tokens=32` preserves the full **`2.61M`-token (`2.49x 1M`, `25,593` blocks) GPU KV cache** on 4x
      A100 80GB (`79.22 GiB` peak VRAM, `+108 MiB` vs `v3`).
+4. **DeepSeek-recommended sampling defaults (`generation_config.json` + `GEN_TOP_P=0.95`) and automatic PTE warmup (`WARM_PTE=1`):**
+   - Ships `generation_config.json` (`temperature=1.0, top_p=0.95`, copied into built views by `build_ou_view.py`) and
+     sets `--override-generation-config={"temperature":1.0,"top_p":0.95}` by default on `SPEC_PROFILE=v4` (`off` on
+     `v3`/`f4`/`k5`; explicit client parameters always override). Measured **`+3.5%` additional sampled coding-agent
+     throughput** (`369 -> 382 tok/s` token-weighted across 5 interleaved repeats) and **`+1.1%`** on sampled short
+     prompts (`263 -> 266 tok/s`).
+   - `serve.sh` runs one 64K-token warmup prefill automatically after `/health` (`WARM_PTE=1`, default on) to populate
+     worker page-table entries on `/engram-shm` before live long-context traffic.
+   - Multi-workload stability soak verified across high concurrency, 512K/1M long-context needles, penalties/constraints,
+     structured outputs, and mid-stream disconnects with zero KV leaks, zero errors, and `KL64 = 0.0171` unchanged.
 
 **Transparency note on what does and does not change in `v4`:** `v4` targets real sampled (`T > 0`) coding-agent traffic
 and edit/rewrite copy spans. Greedy `T=0` single-prompt benchmarks (`~600 tok/s` Python 1x512, `860-870` structured,

@@ -4,6 +4,30 @@ This recipe tunes DeepSeek-V4.1-Flash serving throughput on 4x A100 80GB. Every 
 (speed against the previous setup measured in the same window, output drift and evals against it, stability under load)
 goes into the repository with a dated entry here. Numbers are for one replica (4 GPUs).
 
+## 2026-12-17 (v4.1): generation defaults (`top_p=0.95`), constraint bypass guards, and automatic PTE warmup
+
+- **What:**
+  - **Fail-closed `bad_words` and `allowed_token_ids` linear bypass** (`v4/diffs/dsv41_fixed_policy.py.diff`,
+    `v4/diffs/gpu_model_runner.py.diff`, `v4/diffs/rejection_sampler.py.diff`): extends `Tree-DSpark`'s per-request
+    linear bypass to requests setting `bad_words` or `allowed_token_ids` alongside greedy (`T=0`) and sampling-penalty
+    requests.
+  - **DeepSeek-recommended sampling defaults (`temperature=1.0, top_p=0.95`):** adds `generation_config.json` (sha256
+    `d3dadcc9e3ccd1a4bc1e799614c05b772030d7a884366c477d7f431a349feb2a`, copied into views by `build_ou_view.py` and shipped on both Hugging Face repos) and enables
+    `GEN_TOP_P=0.95` (`--override-generation-config={"temperature":1.0,"top_p":0.95}`) by default for `SPEC_PROFILE=v4`
+    (`GEN_TOP_P=off` on `v3`/`f4`/`k5` so prior rollbacks remain byte-identical; explicit client sampling parameters
+    always take precedence).
+  - **Automatic post-boot 64K Engram PTE warmup (`WARM_PTE=1`):** `serve.sh` now issues one 64K-token warmup prefill
+    after `/health` and page-cache warming so worker page-table entries on `/engram-shm` are populated before live
+    long-context traffic.
+- **Measured (`top_p=0.95` default on `v4`, same 4x A100 80GB PCIe quad, 300 W, HBM OC + +200 MHz core):**
+  - Sampled coding-agent traffic: **`+3.5%` additional throughput** (`369 -> 382 tok/s` token-weighted across 5
+    interleaved repeats).
+  - Sampled short prompts: **`+1.1%`** (`263 -> 266 tok/s`).
+  - Greedy `T=0` benchmarks and long-context prefill throughput remain unchanged vs `v3`.
+- **Stability & quality:** verified under a multi-workload soak covering high concurrency, 512K/1M long-context
+  needles, penalties and token constraints (`bad_words`, `allowed_token_ids`), structured outputs, and mid-stream
+  disconnects with zero KV leaks, zero errors, zero Xids/ECC, and `KL64 = 0.0171` unchanged.
+
 ## 2026-12-17: v4 stack (sampled-only Tree-DSpark, Prompt-Lookup Copy Drafts k=32, static compressor rings)
 
 - **What:**

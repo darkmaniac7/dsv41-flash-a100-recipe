@@ -6,9 +6,9 @@ Modified file: vllm/v1/worker/gpu/model_runner.py
 Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
 Apache License 2.0.
 What changed:
-  Wires Tree-DSpark runtime state, per-request temperature/penalty bypass detection, PLD draft overrides, and static compressor ring hooks.
+  Wires Tree-DSpark runtime state, per-request T=0/penalty/bad_words/allowed_token_ids linear bypass detection, PLD draft overrides, and static compressor ring hooks.
 sha256 of the original file:     0e027657e81b90ad7d0fca90222a7881d110865184424a802dabc1e96b0d9d13
-sha256 of the file after patch:  824bac7b3438d998c31f3adbef1b77ecd4f82b716bfb3552d70abc7d4b7c35a1
+sha256 of the file after patch:  f1b5dc530146e21dfe3b76bc1e8620e2a5c3812dac8112c7d1f2daf1c7a155e0
 Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
 
 --- a/vllm/v1/worker/gpu/model_runner.py
@@ -114,7 +114,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
  
              if self.pooling_runner is not None:
                  assert new_req_data.pooling_params is not None
-@@ -1535,6 +1587,46 @@
+@@ -1535,6 +1587,56 @@
              num_reqs, num_toks, max_query_len, decode_graph_eligible
          )
  
@@ -140,6 +140,16 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
 +                    return True
 +            except Exception:
 +                return True
++        for _lp in getattr(self.sampler, "logits_processors", ()) or ():
++            try:
++                _nbw = getattr(_lp, "num_bad_words", None)
++                if _nbw is not None and int(_nbw.np[req_idx]) > 0:
++                    return True
++                _nat = getattr(_lp, "num_allowed_token_ids", None)
++                if _nat is not None and int(_nat.np[req_idx]) > 0:
++                    return True
++            except Exception:
++                return True
 +        return False
 +
 +    def _req_is_tree_temp_blocked(self, req_idx: int) -> bool:
@@ -161,7 +171,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
      def prepare_inputs(
          self,
          scheduler_output: SchedulerOutput,
-@@ -1655,6 +1747,31 @@
+@@ -1655,6 +1757,31 @@
          )
          seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
  
@@ -193,7 +203,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
          # Some input token ids are directly read from the last sampled tokens
          # and draft tokens. Also, get the logits indices to sample tokens from.
          logits_indices = combine_sampled_and_draft_tokens(
-@@ -1738,6 +1855,56 @@
+@@ -1738,6 +1865,56 @@
                  else None
              ),
          )
@@ -250,7 +260,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
          if self.pcp_manager is not None:
              input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
          return input_batch
-@@ -1878,6 +2045,26 @@
+@@ -1878,6 +2055,26 @@
                  input_batch.idx_mapping,
                  self.sampler.req_states.prefill_len.gpu,
              )
@@ -277,7 +287,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
          else:
              assert self.rejection_sampler is not None
              from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
-@@ -2143,6 +2330,27 @@
+@@ -2143,6 +2340,27 @@
          # uni: a step with a request outside the resident region takes a graph
          # of the second set (keyed num_active_loras=-1), else no graph.
          _uni_variant = (not is_profile) and bool(_uni1_hooks()[3]())
@@ -305,7 +315,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
          batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
              self.cudagraph_manager,
              num_reqs,
-@@ -2179,6 +2387,32 @@
+@@ -2179,6 +2397,32 @@
                  scheduler_output, batch_req_state, batch_desc, num_active_loras
              )
              block_tables, slot_mappings = self.prepare_attn(input_batch)
@@ -338,7 +348,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
              # Mamba prefix-cache pre-copy: migrate recurrent state across block
              # boundaries before the forward. Runs only on real batches, and
              # before model_state.prepare_attn gathers num_accepted_tokens so the
-@@ -2200,6 +2434,8 @@
+@@ -2200,6 +2444,8 @@
                  )
                  self._set_active_loras(*lora_inputs)
          else:
@@ -347,7 +357,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
              # No actual tokens to run. A dummy run for DP or memory profiling.
              # DP padding can exceed max_model_len; split so each dummy request
              # fits a block-table row (bounded by max_num_reqs).
-@@ -2347,6 +2583,8 @@
+@@ -2347,6 +2593,8 @@
              # values above.
              **self.model_state.prepare_inputs(input_batch, self.req_states),
          }
@@ -356,7 +366,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
          if not self.is_first_pp_rank:
              # Update for non-first PP ranks.
              if not requires_raw_input_tokens(self.model):
-@@ -2545,6 +2783,21 @@
+@@ -2545,6 +2793,21 @@
          sampler_output, num_sampled, num_rejected = self.sample(
              hidden_states, input_batch, grammar_output
          )
@@ -378,7 +388,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
  
          if self.pp_handler is not None:
              # Broadcast to non-last PP ranks (handles spec decode multi-token).
-@@ -2647,23 +2900,35 @@
+@@ -2647,23 +2910,35 @@
              spec_hidden_states = get_drafter_hidden_states(
                  self.model, draft_hidden_states
              )
@@ -430,7 +440,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
              if self.pcp_manager is not None:
                  self.pcp_manager.sync_drafts(
                      draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
-@@ -2671,10 +2936,53 @@
+@@ -2671,10 +2946,53 @@
              if num_spec_tokens < self.num_speculative_steps:
                  draft_tokens[:, num_spec_tokens:] = -1
              self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens

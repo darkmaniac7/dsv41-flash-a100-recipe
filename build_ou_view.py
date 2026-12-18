@@ -62,7 +62,9 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DELTA = os.path.join(HERE, "ou-index-delta.json")
 DEFAULT_DRAFTER_DELTA = os.path.join(HERE, "s4b-index-delta.json")
+DEFAULT_GEN_CONFIG = os.path.join(HERE, "generation_config.json")
 INDEX = "model.safetensors.index.json"
+GEN_CONFIG = "generation_config.json"
 SKIP_ENTRIES = {INDEX, ".cache", ".git", ".huggingface"}
 MODULES = ("attn.wo_b", "ffn.shared_experts.w2")
 
@@ -424,6 +426,23 @@ def cmd_view(a):
                 "drafter_overlay_tensors": str(n_ten),
             })
 
+    # Include generation_config.json in the view if the base checkpoint does not already ship one.
+    gen_dst = os.path.join(out, GEN_CONFIG)
+    if not a.no_generation_config and not os.path.lexists(gen_dst):
+        gen_cands = []
+        if a.generation_config:
+            gen_cands.append(a.generation_config)
+        for ovl_p in (a.drafter_overlay, a.overlay):
+            if ovl_p:
+                gen_cands.append(os.path.join(os.path.dirname(os.path.abspath(ovl_p)), GEN_CONFIG))
+        gen_cands.append(DEFAULT_GEN_CONFIG)
+        gen_src = next((c for c in gen_cands if c and os.path.isfile(c)), None)
+        if gen_src:
+            with open(gen_src, "rb") as fi, open(gen_dst + ".part", "wb") as fo:
+                fo.write(fi.read())
+            os.replace(gen_dst + ".part", gen_dst)
+            print(f"generation config: copied {GEN_CONFIG} into view")
+
     ip = os.path.join(out, INDEX)
     if os.path.lexists(ip):
         os.unlink(ip)
@@ -471,6 +490,8 @@ def main():
     v.add_argument("--relative", action="store_true", help="relative links (mount base and view under one parent)")
     v.add_argument("--copy-overlay", action="store_true", help="copy overlay file(s) into the view instead of linking")
     v.add_argument("--allow-different", action="store_true", help="accept an overlay whose sha256 differs from the published one")
+    v.add_argument("--generation-config", default=None, help="generation_config.json to include if base lacks one (auto-detected next to overlay or this script)")
+    v.add_argument("--no-generation-config", action="store_true", help="do not copy generation_config.json into the view")
     v.add_argument("--skip-source-check", action="store_true", help="do not verify base checkpoint source tensors")
     a = ap.parse_args()
     return cmd_overlay(a) if a.cmd == "overlay" else cmd_view(a)

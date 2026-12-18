@@ -6,9 +6,9 @@ Modified file: vllm/v1/core/sched/dsv41_fixed_policy.py
 Modification notice: this file was changed by darkmaniac7 on 2026-12-17. The change is licensed under the
 Apache License 2.0.
 What changed:
-  Integrates PLD hybrid width selection (k=16/24/32) and Tree-DSpark width scheduling with v3 dynamic K=7/9 policy.
+  Integrates PLD hybrid width selection (k=16/24/32), Tree-DSpark width scheduling, and fail-closed bypass for penalties/bad_words/allowed_token_ids.
 sha256 of the original file:     7de92f87d8a76d4ab48d2c68917f3836bb92ee21603ee16314ee40a36facad11
-sha256 of the file after patch:  fff285942ded066d566de487c82dae2633f2d4bc3e5dfe11d3b499593411b727
+sha256 of the file after patch:  374bd759e46f7839d52911555a447a2b2d5d31e9a0817f80258d4b184c35b40c
 Apply with: patch -p1 (paths relative to the site-packages directory), or use ../../build_engine_patches.sh.
 
 --- a/vllm/v1/core/sched/dsv41_fixed_policy.py
@@ -166,7 +166,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
  
      def make_entry(self, request):
          return self.new_entry(Policy({"decay": self.decay}))
-@@ -62,8 +201,74 @@
+@@ -62,8 +201,78 @@
              fresh=False,
              seq=0,
              failed=False,
@@ -193,6 +193,10 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
 +            if float(getattr(sp, "frequency_penalty", 0.0)) != 0.0:
 +                return True
 +            if float(getattr(sp, "presence_penalty", 0.0)) != 0.0:
++                return True
++            if getattr(sp, "bad_words_token_ids", None) or getattr(sp, "bad_words", None):
++                return True
++            if getattr(sp, "allowed_token_ids", None):
 +                return True
 +        except Exception:
 +            return True
@@ -241,7 +245,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
      def admit(self, request):
          if getattr(request, "verification_draft_limit", None) is None:
              self.active[request.request_id] = self.make_entry(request)
-@@ -98,7 +303,173 @@
+@@ -98,7 +307,173 @@
              )
              self.warned = True
  
@@ -415,7 +419,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
          conc = max(1, len(requests))
          result = {
              r.request_id: self._clamp_in_graph(self.active[r.request_id].k, conc)
-@@ -161,12 +532,22 @@
+@@ -161,12 +536,22 @@
              }
          if all_k0:
              self._k0_last_obs_bucket = obs_bucket
@@ -438,7 +442,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
          needs_init = any(
              (e := self.active.get(r.request_id)) is not None
              and getattr(r, "verification_draft_limit", None) is None
-@@ -406,6 +787,78 @@
+@@ -406,6 +791,78 @@
                              and e.seq >= 1
                          ):
                              e.plugin.trimmed = True
@@ -517,7 +521,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
          return result
  
      def scheduled(self, output, residents, concurrency):
-@@ -572,14 +1025,136 @@
+@@ -572,14 +1029,136 @@
              load_epoch=hash(key),
          )
          self.trace(dict(event="feedback", **event))
@@ -654,7 +658,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
      def draft_budget(self, request) -> int | None:
          """Max draft tokens this request can possibly use on the next step.
  
-@@ -590,10 +1165,44 @@
+@@ -590,10 +1169,44 @@
          unclamped throughput estimator wants to climb.
          """
          entry = self.active.get(request.request_id)
@@ -700,7 +704,7 @@ Apply with: patch -p1 (paths relative to the site-packages directory), or use ..
          if not getattr(entry.plugin, "trimmed", False) or entry.k >= 5:
              return 5
          if self._batch_target_k is not None:
-@@ -610,6 +1219,8 @@
+@@ -610,6 +1223,8 @@
  
      def forget(self, request_id):
          self.active.pop(request_id, None)
